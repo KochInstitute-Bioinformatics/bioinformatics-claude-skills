@@ -68,8 +68,9 @@ If the file or a needed key is missing, ask the user for the value (an empty ans
 
 Run `pwd` to record `{CWD}`. Derive:
 - `{WD_NAME}` = basename of `{CWD}`
-- `{TODAY_YYMMDD}` = today's date as `YYMMDD`
-- `{RESULTS_DIR}` = `{CWD}/results/{TODAY_YYMMDD}_{WD_NAME}`
+- `{TODAY_YYMMDD}` = today's date as `YYMMDD` (Rmd file names)
+- `{TODAY_ISO}` = today's date as `YYYY-MM-DD` (results folder)
+- `{RESULTS_DIR}` = `{CWD}/results/{TODAY_ISO}_{WD_NAME}`
 
 Inform the user:
 ```
@@ -95,9 +96,9 @@ ls {SIF} 2>/dev/null
   ```bash
   {SINGULARITY_LOAD}
   singularity exec {SIF} \
-    Rscript -e 'for (p in c("tximport","DESeq2","edgeR","apeglm","fgsea","msigdbr","GseaVis","DRIMSeq","DEXSeq","stageR","openxlsx","tidyverse","matrixStats","ggrepel","showtext")) cat(sprintf("%-12s %s\n", p, requireNamespace(p, quietly=TRUE)))'
+    Rscript -e 'for (p in c("tximport","DESeq2","edgeR","apeglm","fgsea","msigdbr","GseaVis","DRIMSeq","DEXSeq","stageR","openxlsx","tidyverse","matrixStats","ggrepel","showtext","ComplexHeatmap","plotly","DT")) cat(sprintf("%-12s %s\n", p, requireNamespace(p, quietly=TRUE)))'
   ```
-  `tximport`, `DESeq2`, `edgeR`, `apeglm`, `fgsea` are mandatory. `msigdbr` is needed only if GSEA is requested; `GseaVis` only for `gseaNb` enrichment curves; `DRIMSeq`, `DEXSeq` and `stageR` only if the DTU module is requested; `showtext` only for unicode-label PCA figures. (`rtracklayer` is no longer required — annotation is staged as TSVs, not parsed from the GTF in R.) If a mandatory one is `FALSE`, stop and tell the user the image must be rebuilt (packages go in the Docker image, never `install.packages()` at runtime).
+  `tximport`, `DESeq2`, `edgeR`, `apeglm`, `fgsea` are mandatory. `msigdbr` is needed only if GSEA is requested; `GseaVis` only for `gseaNb` enrichment curves; `DRIMSeq`, `DEXSeq` and `stageR` only if the DTU module is requested; `showtext` only for unicode-label PCA figures; `ComplexHeatmap` only for the heatmap module; `plotly` and `DT` only for the consolidated client report. (`rtracklayer` is no longer required — annotation is staged as TSVs, not parsed from the GTF in R.) If a mandatory one is `FALSE`, stop and tell the user the image must be rebuilt (packages go in the Docker image, never `install.packages()` at runtime).
 - **Not found**: tell the user to pull it on a compute node first (not the login node):
   ```bash
   cd {SIF_DIR}
@@ -180,11 +181,15 @@ Store `{TX2GENE_TSV}` and `{GENE2TYPESYM_TSV}`. The GTF copy under nf-core `work
    - `Sample` — the sample folder name (must match the multiqc `Sample` column exactly)
    - `Folder` — relative path to the folder containing `quant.sf`
    - `Condition` — **blank, user fills in** (the primary DE factor)
+   - `Include` — `Yes` by default; `No` drops the sample from differential expression and every later stage
+   - `ExcludeReason` — blank; required when `Include` is `No` (what the QC showed)
    - plus the curated QC columns from Step 7, pre-joined
-2. Show the table. Ask the user to fill `Condition` (and any extra factors: `Cell`, `Experiment`, `Genotype`, `Sex`, etc.).
-3. Validate: `Condition` values cannot contain spaces; warn if a project has only one condition (no DE possible) or fewer than 2 replicates per condition (DE underpowered).
+2. Show the table. Ask the user to fill `Condition` (and any extra factors: `Cell`, `Experiment`, `Genotype`, `Sex`, `Batch`, etc.; continuous covariates such as age or RIN stay numeric).
+3. Validate: `Condition` values cannot contain spaces; `Include` is `Yes` or `No`; every `No` has an `ExcludeReason`; warn if the included samples have only one condition (no DE possible) or fewer than 2 replicates per condition (DE underpowered).
 
-Store as `{SAMPLE_META}`. If the user already has a hand-made samples xlsx (as in the example Rmds), offer to use that instead and just join QC onto it.
+**Never set `Include` to `No` yourself.** Flag the sample, show the evidence, and wait for the user's decision.
+
+Store as `{SAMPLE_META}`. If the user already has a hand-made samples xlsx (as in the example Rmds), offer to use that instead and just join QC onto it (a sheet without `Include` means every sample is included).
 
 ---
 
@@ -226,13 +231,13 @@ These columns become PCA colour overlays in Step 11: `plotPCA(vsd, intgroup = "P
 
 ## Step 8 — DE comparisons & downstream menu
 
-Ask: "Which condition is the reference (baseline) level?" and "Which contrasts do you want?" (e.g. each treatment vs reference). For multi-factor designs, ask for the design formula (default `~ Condition`).
+Ask: "Which condition is the reference (baseline) level?" and "Which contrasts do you want?", each as test vs baseline (e.g. each treatment vs reference; the baseline may also be a non-reference level, such as B vs C). For multi-factor designs, ask for the design formula (default `~ Condition`), with the factor of interest last. Store as `{REF}`, `{DESIGN}` and `{CONTRASTS}`.
 
 Ask which optional downstream modules to generate (multi-select):
 1. **GSEA** — in-R `fgsea`, ranked by the DESeq2 Wald statistic (`stat`). Ask which **MSigDB collection(s)** to test (per-project biology choice; same menu as the seurat skill: H / C2:CP / C5 GO:BP / C7:IMMUNESIGDB / C8 / C6 / C3:TFT). Store as `{GSEA_COLLECTIONS}`.
 2. **GseaVis enrichment plots** — `gseaNb` curves for named gene sets of interest.
-3. **Counts-of-interest plots** — `plotCounts` jitter plots for a user-supplied gene list (e.g. sex genes `Xist`/`Ddx3y` for sex-check, or pathway genes).
-4. **Heatmap** — `ComplexHeatmap` of top variable / top DE genes.
+3. **Counts-of-interest plots** — `plotCounts` jitter plots for a user-supplied gene list (e.g. sex genes `Xist`/`Ddx3y` for sex-check, or pathway genes). Store as `{GOI}`.
+4. **Heatmap** — `ComplexHeatmap` of top variable / top DE genes. Ask which of the two.
 5. **Differential transcript usage (DTU)** — isoform-proportion changes between conditions from the same `quant.sf` files (no new upstream run): DRIMSeq filter → DEXSeq → stageR. **Paired-end only: if `{MODE}` = `3pDGE`, do not offer this item** — a 3′ tag library carries no isoform-level information and the results would be meaningless; say so if the user asks. Ask for: the single contrast to test (DEXSeq runs one contrast at a time; default = the first contrast from above; more can be added as extra runs), and filter thresholds (defaults: `min_samps_gene_expr` = n samples, `min_gene_expr` = 10, `min_samps_feature_expr` = smallest condition size, `min_feature_expr` = 10, `min_samps_feature_prop` = smallest condition size, `min_feature_prop` = 0.1). Store as `{DTU_CONTRAST}` and `{DTU_FILTERS}`.
 
 `msigdbr` + `fgsea` must be in the image for module 1; `GseaVis` for module 2; `DRIMSeq` + `DEXSeq` + `stageR` for module 5 (verified in Step 2).
@@ -260,6 +265,13 @@ Ask for author name and project title for the Rmd headers.
 
 Write `{TODAY_YYMMDD}_{WD_NAME}_01_import_qc.Rmd`. **Self-contained — do NOT `source('Rcode/*.R')`; inline every function used.** Set `options(scipen = 9)`.
 
+**Every stage Rmd (01–04 and the report)** starts its setup chunk with `SEED <- 42; set.seed(SEED)` and ends with this chunk (`{NN}` = stage number, or `report`):
+```r
+si <- sessionInfo()
+writeLines(capture.output(si), file.path(OUT, "{WD_NAME}_{NN}_sessionInfo.txt"))
+si
+```
+
 Key sections:
 1. **Load libraries** (mode-dependent): always `tximport, DESeq2, tidyverse, matrixStats, openxlsx, ggrepel`; add `edgeR` only for 3′ DGE.
 2. **Load annotation** by reading the two staged TSVs (Step 5) — `tx2gene` from nf-core's `salmon.merged.tx2gene.tsv`, `gene2typesym` from the awk-extracted biotype map. Do NOT `rtracklayer::import` the GTF in the Rmd:
@@ -275,7 +287,20 @@ Key sections:
    files <- file.path(dir, samples$Folder, "quant.sf")
    names(files) <- samples$Sample
    stopifnot(all(file.exists(files)))
-   txi <- tximport(files, type = "salmon", tx2gene = tx2gene)
+   txi_all <- tximport(files, type = "salmon", tx2gene = tx2gene)
+
+   # Include / ExcludeReason (Step 6): QC plots keep every sample; everything downstream uses included ones
+   if (!"Include" %in% names(samples)) samples$Include <- "Yes"
+   if (!"ExcludeReason" %in% names(samples)) samples$ExcludeReason <- NA_character_
+   stopifnot(all(samples$Include %in% c("Yes", "No")))
+   keep <- samples$Include == "Yes"
+   reason <- samples$ExcludeReason[!keep]
+   stopifnot(all(!is.na(reason) & nzchar(trimws(reason))))     # every exclusion needs a reason
+   samples_all <- samples
+   samples <- samples[keep, , drop = FALSE]
+   txi <- txi_all
+   for (m in c("abundance", "counts", "length")) txi[[m]] <- txi_all[[m]][, keep, drop = FALSE]
+   if (any(!keep)) knitr::kable(samples_all[!keep, c("Sample", "ExcludeReason")], caption = "Excluded samples")
 
    intCt <- round(txi$counts, 0)                 # ALWAYS round: quant.sf counts are not integers
    colnames(intCt) <- paste0(colnames(intCt), ".intCt")
@@ -295,10 +320,10 @@ Key sections:
    dumpDat <- merge(intCt, l2cpm, by = 0, all = TRUE)
    ```
    Use the expression suffix (`.l2tpm` vs `.l2cpm`) consistently everywhere downstream.
-5. **Annotate** `dumpDat` → `assembleDat`: merge `gene2typesym`; add `Avg = rowMeans(.l2tpm/.l2cpm)`, `Var = rowVars(...)`, `LowExpLowVar = (Avg <= 0.1 & Var <= 0.1)`.
+5. **Annotate** `dumpDat` → `assembleDat`: name the gene-ID column `gene_id` (`merge(by = 0)` calls it `Row.names`); merge `gene2typesym`; add `Avg = rowMeans(.l2tpm/.l2cpm)`, `Var = rowVars(...)`, `LowExpLowVar = (Avg <= 0.1 & Var <= 0.1)`.
 6. **MPG (max-per-gene representative)** — loop over unique `gene_name`, mark the highest-`Avg` geneid `"Yes"` (first on ties). Used to deduplicate symbols for plotting/ranking.
 7. **QC boxplots** — all genes, then expressed protein-coding only (`MPG == "Yes" & gene_biotype == "protein_coding" & LowExpLowVar == "No"`).
-8. **Exploratory PCA** — `vsd <- vst(dds, blind = TRUE)`, `plotPCA(vsd, intgroup = "Condition", ntop = 500)`, plus one PCA per curated QC column (`PctMapped`, `PctDup`, `rRNApct`, `Bias5to3`, …) to catch technical drivers. (Build `dds` here per Step 12 so the same object is reused.) **Lay the panel out compactly** — put the `dds`/`vst` build in its own chunk, then a plotting chunk with `fig.width=7, fig.height=6, out.width="50%", fig.show="hold"` so the ~7 PCAs tile 2-per-row (larger panels, still compact) instead of stacking full-height with whitespace between them. `print()` each plot (including the first) inside the loop so `fig.show="hold"` collects them all. (Tune density via `out.width`: `"50%"` = 2/row, `"33%"` = 3/row smaller.)
+8. **Exploratory PCA** — on **all** samples: build `dds_qc` from `txi_all` / `samples_all` with the mode's constructor (Step 12) and `design = ~ 1`, then `vsd <- vst(dds_qc, blind = TRUE)`, `plotPCA(vsd, intgroup = "Condition", ntop = 500)`, plus one PCA per curated QC column (`PctMapped`, `PctDup`, `rRNApct`, `Bias5to3`, …) to catch technical drivers, one per extra design factor, and one by `Include` if any sample is excluded. **Lay the panel out compactly** — put the `dds_qc`/`vst` build in its own chunk, then a plotting chunk with `fig.width=7, fig.height=6, out.width="50%", fig.show="hold"` so the PCAs tile 2-per-row (larger panels, still compact) instead of stacking full-height with whitespace between them. `print()` each plot (including the first) inside the loop so `fig.show="hold"` collects them all. (Tune density via `out.width`: `"50%"` = 2/row, `"33%"` = 3/row smaller.)
 9. Save a checkpoint: `saveRDS(list(txi = txi, samples = samples, assembleDat = assembleDat), file.path(OUT, "import_checkpoint.rds"))` and write `assembleDat` to xlsx.
 
 ---
@@ -308,30 +333,80 @@ Key sections:
 Write `{TODAY_YYMMDD}_{WD_NAME}_02_deg.Rmd`. Load the checkpoint from Rmd 01.
 
 Key sections:
-1. **Set factors / reference level:** `samples$Condition <- factor(samples$Condition, levels = c("{REF}", ...))`.
-2. **Build `dds` — MODE-BRANCHED (the second critical fork):**
+1. **Constants and factors** (define the constants once, at the top):
+   ```r
+   DESIGN    <- {DESIGN}                      # e.g. ~ Condition, or ~ Batch + Condition
+   FACTOR    <- "Condition"                   # factor the contrasts test; last term of DESIGN
+   LEVELS    <- c("{REF}", {OTHER_LEVELS})    # every level: reference first, then the order to plot
+   CONTRASTS <- list(c("{TEST}", "{REF}"))    # one c(test, baseline) per contrast
+   PADJ_SIG  <- 0.05
+   LFC_SIG   <- 1
+
+   samples[[FACTOR]] <- factor(samples[[FACTOR]], levels = LEVELS)
+   for (v in all.vars(DESIGN)) if (is.character(samples[[v]]) || is.logical(samples[[v]])) samples[[v]] <- factor(samples[[v]])
+   samples <- droplevels(samples)
+   rownames(samples) <- samples$Sample
+   ```
+   A categorical covariate coded as numbers (Batch 1/2/3) needs an explicit `factor()`. Continuous covariates (age, RIN) stay numeric; centre and scale them with `as.numeric(scale(x))`. A value missing from `LEVELS` becomes `NA` and stops the check below. Keep the level order fixed between runs: it can move a few borderline calls.
+2. **Check the design before fitting** — missing values, confounding, rank, residual degrees of freedom:
+   ```r
+   vars <- all.vars(DESIGN)
+   stopifnot(all(vars %in% names(samples)), !anyNA(samples[, vars]))
+   for (v in setdiff(vars, FACTOR))
+     if (is.factor(samples[[v]])) print(table(samples[[v]], samples[[FACTOR]], dnn = c(v, FACTOR)))
+   mm <- model.matrix(DESIGN, data = samples)
+   if (qr(mm)$rank < ncol(mm)) stop("Design is not full rank: a term is confounded with another. See the tables above.")
+   if (nrow(mm) <= ncol(mm)) stop("No residual degrees of freedom: too few samples for this design.")
+   ```
+   If this stops, report the confounding to the user. Do not drop a covariate without asking.
+3. **Build `dds` — MODE-BRANCHED (the second critical fork):**
    - **paired-end:**
      ```r
-     dds <- DESeqDataSetFromTximport(txi = txi, colData = samples, design = ~ Condition)
+     dds <- DESeqDataSetFromTximport(txi = txi, colData = samples, design = DESIGN)
      ```
      (passes `txi` so DESeq2 uses the average-transcript-length offset — correct for full-length libraries.)
    - **3′ DGE:**
      ```r
-     dds <- DESeqDataSetFromMatrix(countData = intCt, colData = samples, design = ~ Condition)
+     dds <- DESeqDataSetFromMatrix(countData = round(txi$counts, 0), colData = samples, design = DESIGN)
      ```
-     (uses the rounded integer counts directly, **no** length offset — correct for 3' tag libraries. `intCt` here must be `round(txi$counts, 0)` without the `.intCt` colname suffix.)
-   - `dds$Condition <- relevel(dds$Condition, "{REF}")`.
-3. **`dds <- DESeq(dds)`**; `resultsNames(dds)`.
-4. **Per-contrast results** — `lfcShrink(dds, coef = i, type = "apeglm")`; recover the Wald `stat` from `dds@rowRanges@elementMetadata[, paste0("WaldStatistic_", i)]` (apeglm drops `stat`; the `stat`/Wald column is the GSEA ranking metric). Suffix columns per comparison and merge into `assembleDat`.
-5. **Write outputs:** supplemental workbook `*_supplemental.xlsx` — a multi-sheet file bundling the per-gene `assembled` table (counts, l2tpm/l2cpm, DE stats, **plus a per-contrast `.sig` direction column** = Up/Down/ns by `LFC_SIG`/`PADJ_SIG`, **restricted to the same expressed-protein-coding-MPG universe** as the summary/volcano so all three report identical counts — genes outside that universe are `ns` by design) and the `DEG_summary` sheet (Step 5b). Plus GEO processed-data matrices (`.intCt`, `.l2tpm`/`.l2cpm`) as tab-delimited txt keyed by ENSID. Keep the `.sig`/summary cutoffs identical to the volcano.
-5b. **DEG summary table** — per-contrast counts of Up / Down / Total over the expressed protein-coding MPG universe. **Define `LFC_SIG` / `PADJ_SIG` once as shared constants (default `1` / `0.05`) and use them for BOTH this summary AND the volcano colouring/guides** so the table and the figure can never report different significant-gene sets. Write `*_DEG_summary.xlsx`.
+     (uses the rounded integer counts directly, **no** length offset — correct for 3' tag libraries.)
+4. **Fit and check the model:** `dds <- DESeq(dds)`; `resultsNames(dds)`; `plotDispEsts(dds)`. Gene-wise dispersions should scatter around a decreasing fitted curve, with final values pulled toward it. Say so in the report if the curve misses the cloud or DESeq2 reports that it replaced the parametric fit.
+5. **Per-contrast results, diagnostics and apeglm shrinkage:**
+   ```r
+   comparisons <- character(0)
+   for (ct in CONTRASTS) {
+     test <- ct[1]; base <- ct[2]
+     d <- dds
+     if (levels(d[[FACTOR]])[1] != base) {         # apeglm needs a coefficient: refit with this baseline
+       d[[FACTOR]] <- relevel(d[[FACTOR]], ref = base)
+       d <- DESeq(d, quiet = TRUE)
+     }
+     coef <- make.names(paste0(FACTOR, "_", test, "_vs_", base))
+     stopifnot(coef %in% resultsNames(d))
+     res <- results(d, name = coef, alpha = PADJ_SIG)        # alpha must equal the cutoff used below
+     shr <- lfcShrink(d, coef = coef, res = res, type = "apeglm")
+     shr$stat <- res$stat                                     # apeglm drops the Wald statistic (GSEA ranking)
+
+     cn <- sub(paste0("^", FACTOR, "_"), "", coef)
+     cat("\n=====", cn, "=====\n")
+     summary(res)                                             # up/down, Cook's outliers, independent filtering
+     plotMA(res, alpha = PADJ_SIG, main = paste(cn, "(unshrunken)"))
+
+     idx <- match(assembleDat$gene_id, rownames(shr))
+     for (col in colnames(shr)) assembleDat[[paste0(cn, ".", col)]] <- shr[[col]][idx]
+     comparisons <- c(comparisons, cn)
+   }
+   ```
+   Loop over `comparisons` in every later section (never over all of `resultsNames(dds)`, which also lists covariate coefficients). In the MA plot the cloud should be centred on zero across expression levels; flag asymmetry or a trend. A truly global expression shift is re-centred by normalisation and cannot be seen here (it needs spike-ins). With an interaction term, a main-effect contrast is the effect at the other factor's reference level; test the interaction itself with its name from `resultsNames(dds)` as `coef`.
+6. **Write outputs:** supplemental workbook `*_supplemental.xlsx` — a multi-sheet file bundling the per-gene `assembled` table (counts, l2tpm/l2cpm, DE stats, **plus a per-contrast `.sig` direction column** = Up/Down/ns by `LFC_SIG`/`PADJ_SIG`, **restricted to the same expressed-protein-coding-MPG universe** as the summary/volcano so all three report identical counts — genes outside that universe are `ns` by design) and the `DEG_summary` sheet (item 6b). Plus GEO processed-data matrices (`.intCt`, `.l2tpm`/`.l2cpm`) as tab-delimited txt keyed by ENSID. Keep the `.sig`/summary cutoffs identical to the volcano.
+6b. **DEG summary table** — per-contrast counts of Up / Down / Total over the expressed protein-coding MPG universe. **Define `LFC_SIG` / `PADJ_SIG` once as shared constants (default `1` / `0.05`) and use them for BOTH this summary AND the volcano colouring/guides** so the table and the figure can never report different significant-gene sets. Write `*_DEG_summary.xlsx`.
    ```r
    data.frame(Comparison = cn,
               Up   = sum(lfc >  LFC_SIG & padj < PADJ_SIG),
               Down = sum(lfc < -LFC_SIG & padj < PADJ_SIG),
               Total_DE = sum(abs(lfc) > LFC_SIG & padj < PADJ_SIG))
    ```
-6. **Volcano plots** — filter to expressed protein-coding MPG genes; `NA padj → 1`, `NA log2FC → 0`, ceiling small padj (`< 1e-20 → 1e-20`); inline `ggplot`, one plot per contrast. **Conventional orientation: `log2FC` on x, `-log10(padj)` on y** (the `1e-20` floor caps the y-axis at `-log10(1e-20) = 20` — this is the auto axis cap, not a hardcoded `ylim`). **Colour by direction × significance**: Up = `LFC > 1 & padj < 0.05` (red), Down = `LFC < -1 & padj < 0.05` (blue), else grey; dashed guides at `x = ±1` and `y = -log10(0.05)`:
+7. **Volcano plots** — filter to expressed protein-coding MPG genes; `NA padj → 1`, `NA log2FC → 0`, ceiling small padj (`< 1e-20 → 1e-20`); inline `ggplot`, one plot per contrast. **Conventional orientation: `log2FC` on x, `-log10(padj)` on y** (the `1e-20` floor caps the y-axis at `-log10(1e-20) = 20` — this is the auto axis cap, not a hardcoded `ylim`). **Colour by direction × significance**: Up = `LFC > 1 & padj < 0.05` (red), Down = `LFC < -1 & padj < 0.05` (blue), else grey; dashed guides at `x = ±1` and `y = -log10(0.05)`:
    ```r
    d$sig <- dplyr::case_when(d[[col_lfc]] >  1 & d[[col_padj]] < 0.05 ~ "Up",
                              d[[col_lfc]] < -1 & d[[col_padj]] < 0.05 ~ "Down",
@@ -345,7 +420,42 @@ Key sections:
    d$toLabel <- NA_character_; d$toLabel[label_idx] <- d$gene_name[label_idx]
    ```
    `geom_label_repel(color = "black")` on `toLabel` only; x-limits from `max(abs(LFC))`.
-7. **Write `.rnk` files** for the GSEA module: `gene_name` + Wald `stat`, MPG protein-coding only, `complete.cases`, into `{RESULTS_DIR}/gsea/`.
+8. **Write `.rnk` files** for the GSEA module: `gene_name` + Wald `stat`, MPG protein-coding only, `complete.cases`, into `{RESULTS_DIR}/gsea/`.
+9. **Counts-of-interest plots** (only if requested):
+   ```r
+   GOI <- c({GOI})                                           # gene symbols, quoted
+   hit <- assembleDat[assembleDat$gene_name %in% GOI & assembleDat$MPG == "Yes", ]
+   absent <- setdiff(GOI, hit$gene_name)
+   if (length(absent)) cat("Not found:", paste(absent, collapse = ", "), "\n")
+   for (k in seq_len(nrow(hit))) {
+     d <- plotCounts(dds, gene = hit$gene_id[k], intgroup = FACTOR, returnData = TRUE)
+     print(ggplot(d, aes(x = .data[[FACTOR]], y = count)) +
+       geom_jitter(width = 0.15, height = 0, size = 2) + scale_y_log10() +
+       labs(title = hit$gene_name[k], x = NULL, y = "Normalised count + 0.5") + theme_bw())
+   }
+   ```
+10. **Heatmap** (only if requested):
+    ```r
+    N_TOP <- 50
+    vsd  <- vst(dds, blind = FALSE)
+    pool <- with(assembleDat, gene_id[which(MPG == "Yes" & gene_biotype == "protein_coding" & LowExpLowVar == "No")])
+    pool <- intersect(pool, rownames(vsd))
+    mat  <- assay(vsd)[pool, ]
+    mat  <- mat[head(order(matrixStats::rowVars(mat), decreasing = TRUE), N_TOP), ]
+    mat  <- t(scale(t(mat)))                                  # row z-score
+    rownames(mat) <- assembleDat$gene_name[match(rownames(mat), assembleDat$gene_id)]
+    ann  <- as.data.frame(SummarizedExperiment::colData(dds)[, all.vars(DESIGN), drop = FALSE])
+    ComplexHeatmap::Heatmap(mat, name = "z-score",
+      top_annotation = ComplexHeatmap::HeatmapAnnotation(df = ann),
+      row_names_gp = grid::gpar(fontsize = 7))
+    ```
+    For top DE genes, restrict `pool` to genes significant in the contrast (`padj < PADJ_SIG`, `abs(LFC) > LFC_SIG`) and rank by `abs(.stat)` in place of variance.
+11. **Save the checkpoint** used by the consolidated report (`universe` = the expressed protein-coding MPG table of item 6b):
+    ```r
+    saveRDS(list(dds = dds, assembleDat = assembleDat, universe = universe,
+                 deg_summary = deg_summary, comparisons = comparisons),
+            file.path(OUT, "deg_checkpoint.rds"))
+    ```
 
 ---
 
@@ -360,8 +470,8 @@ Write `{TODAY_YYMMDD}_{WD_NAME}_03_gsea.Rmd`. **Use in-R `fgsea` — self-contai
      all_c2 <- msigdbr(db_species = "HS", species = "Mus musculus", collection = "C2")
      cp_sets <- all_c2[grepl("^CP", all_c2$gs_subcollection), ]   # excludes CGP (chemical/genetic perturbations)
      ```
-   - **Caveat — `msigdbr` 26.x fetches its gene-set data at runtime** (via the `msigdbdf` data package) instead of bundling it; the first `msigdbr()` call downloads tens of MB. The render therefore **needs internet on the compute node**. On an offline-compute cluster the GSEA step will hang — pre-seed the `msigdbdf` cache (run `msigdbr::msigdbr()` once on a node with internet, or bake `msigdbdf` into the image) before submitting `run_03`.
-3. `fgsea(pathways = sets, stats = gene_ranks, minSize = 10, maxSize = 500)` per collection per contrast; `padj < 0.05`.
+   - **Caveat — the gene-set data are downloaded, not bundled.** `msigdbr` 24.1.0 and later fetches them at runtime (the `msigdbdf` package is no longer needed); 25.1.1 was observed to cache them in `~/.cache/R/msigdbr` and reuse them. The version in the container depends on when the image was built. The first render therefore **needs internet on the compute node** unless the cache already holds the data. Record `unique(db_version)` from the returned table in the report.
+3. `set.seed(SEED)` immediately before each `fgsea(pathways = sets, stats = gene_ranks, minSize = 10, maxSize = 500)` call (its p-values come from random sampling), per collection per contrast; `padj < 0.05`.
 4. NES bar/dot plots (colour by sign); leading-edge genes per significant set to xlsx (one sheet per collection).
 5. If GseaVis requested: `gseaNb()` enrichment curves for named sets of interest; **`fig.width >= 14`** or the p-value table is cropped.
 
@@ -369,7 +479,7 @@ Write `{TODAY_YYMMDD}_{WD_NAME}_03_gsea.Rmd`. **Use in-R `fgsea` — self-contai
 
 ## Step 13b — Generate Rmd 04: Differential Transcript Usage (if requested; paired-end only)
 
-Write `{TODAY_YYMMDD}_{WD_NAME}_04_dtu.Rmd`. **Self-contained**; `knitr::opts_chunk$set(cache = FALSE)`; `options(scipen = 9)`; **load `DRIMSeq`/`DEXSeq`/`stageR`/`tximport` BEFORE `tidyverse`** (namespace masking, see Notes). Load `samples` from the Rmd 01 checkpoint and `tx2gene` from `{TX2GENE_TSV}`. This module does **not** reuse the gene-level `txi` — it re-imports at transcript level. It tests one contrast, `{DTU_CONTRAST}` (subset `samples` to the two conditions involved before filtering).
+Write `{TODAY_YYMMDD}_{WD_NAME}_04_dtu.Rmd`. **Self-contained**; `knitr::opts_chunk$set(cache = FALSE)`; `options(scipen = 9)`; **load `DRIMSeq`/`DEXSeq`/`stageR`/`tximport` BEFORE `tidyverse`** (namespace masking, see Notes). Load `samples` from the Rmd 01 checkpoint and `tx2gene` from `{TX2GENE_TSV}`. This module does **not** reuse the gene-level `txi` — it re-imports at transcript level. It tests one contrast, `{DTU_CONTRAST}` (subset `samples` to the two conditions involved before filtering). The checkpoint holds included samples only. The DTU model below does **not** adjust for the covariates in `{DESIGN}`; tell the user if there are any.
 
 1. **Transcript-level import** — the key difference from Rmd 01 (`txOut = TRUE`, no `tx2gene` collapse):
    ```r
@@ -454,6 +564,8 @@ singularity exec \
     )"
 ```
 
+In each script, save the render's exit status right after `singularity exec` (`status=$?`), append a dated section to `${OUT}/RUN_INFO.txt` (date, host, job id if there is one, container image, Rmd rendered), and end with `exit $status` so a failed render still fails the job. If a `repro-record` skill is installed, use its capture block for the record.
+
 Scripts: `run_01_import_qc.sh`, `run_02_deg.sh`, and (if requested) `run_03_gsea.sh` and `run_04_dtu.sh`. `run_04_dtu.sh` uses the Large tier (64G / 4h / 8 CPUs) and does not depend on Rmd 02, only on the Rmd 01 checkpoint.
 
 ---
@@ -461,7 +573,7 @@ Scripts: `run_01_import_qc.sh`, `run_02_deg.sh`, and (if requested) `run_03_gsea
 ## Step 15 — Generate summary report
 
 After the reports are rendered, write a standalone `{WD_NAME}_summary_report.html` into `{RESULTS_DIR}` — a self-contained page (inline CSS, **no external dependencies**, no R needed) that ties the deliverables together:
-- Study-design block: mode (paired-end/3pDGE), samples/conditions, organism/annotation, contrast(s), significance cutoff.
+- Study-design block: mode (paired-end/3pDGE), samples/conditions, excluded samples with reasons, organism/annotation, design formula, contrast(s), significance cutoff.
 - QC summary table (the curated multiqc metrics per sample).
 - **Card links to each stage HTML** (`_01_import_qc.html`, `_02_deg.html`, `_03_gsea.html`, `_04_dtu.html`) and to the data deliverables (supplemental/DEG-summary/GSEA/DTU xlsx, GEO matrices).
 - Headline results: DEG up/down counts, top GSEA programs, and (if run) DTU gene/transcript counts.
@@ -470,9 +582,9 @@ After the reports are rendered, write a standalone `{WD_NAME}_summary_report.htm
 
 **Two report flavours — pick by audience:**
 - *Summary index* (above) — a lightweight page that **links out** to the three stage HTMLs. For the analyst / internal use.
-- *Consolidated client report* — **one self-contained HTML that embeds the actual results** (figures + tables from all three stages) for handing to the scientist. Build it as a separate Rmd (`{...}_report.Rmd`) that **loads the saved outputs** (`import_checkpoint.rds`, `deg_checkpoint.rds`, `*_GSEA_fgsea.xlsx`, `*_ORA_clusterProfiler.xlsx`) and re-plots — do NOT re-run DESeq. Use `echo=FALSE` globally (hide all code), narrative section intros in plain language (define "up = higher in <test>"), `output: html_document` with `toc_float`, `theme: flatly`, `df_print: kable`, `self_contained: true`. Render with a clean `output_file` like `{PROJECT}_Results_Report.html`. Verify it embeds figures as base64 with zero external `src` (truly portable single file).
+- *Consolidated client report* — **one self-contained HTML that embeds the actual results** (figures + tables from all three stages) for handing to the scientist. Build it as a separate Rmd (`{...}_report.Rmd`) that **loads the saved outputs** (`import_checkpoint.rds`, `deg_checkpoint.rds`, `*_GSEA_fgsea.xlsx`, and an ORA workbook only if one exists in `{RESULTS_DIR}` — this pipeline does not generate ORA) and re-plots — do NOT re-run DESeq. Use `echo=FALSE` globally (hide all code), narrative section intros in plain language (define "up = higher in <test>"), `output: html_document` with `toc_float`, `theme: flatly`, `df_print: kable`, `self_contained: true`. Render with a clean `output_file` like `{PROJECT}_Results_Report.html`. Verify it embeds figures as base64 with zero external `src` (truly portable single file).
   - **Interactive volcano + DEG table:** a `plotly` volcano (hover for gene name) alongside a `DT::datatable()` of the same expressed-protein-coding-MPG universe, both built from plain data frames (no `crosstalk` linkage — a linked-slider version was tried and then deliberately removed per user feedback; keep this section to a standalone plot + table). Sort the DEG table by `padj` ascending by default via DT's `order` option, and give it `extensions = "Buttons"` with `buttons = c("copy", "csv", "excel")` so the client can export exactly what they've searched/sorted to. Still a single portable HTML file (`self_contained: true` still applies; verify no external `src` as before).
-  - **Interactive GSEA/ORA tables:** replace static `kable` GSEA/ORA tables with one `DT::datatable()` per collection (GSEA) or per collection×direction (ORA), same `Buttons` export extension as the DEG table. Show **all** significant sets (`padj < 0.05`), not a fixed top-N — a hardcoded top-15/20 cap defeats the point of an interactive, searchable table when a collection like C5 GO:BP can have hundreds of hits. Header each table with a count like "N significant / M tested" for context. Rendering multiple `DT` widgets from a loop over sheet names in one chunk requires `results='asis'` and returning `htmltools::tagList(lapply(sheets, \(sh) htmltools::tagList(htmltools::h4(...), DT::datatable(...))))` as the chunk's final value — a bare `for` loop with `print(knitr::kable(...))` only ever shows the last widget.
+  - **Interactive GSEA tables (and ORA, if that workbook exists):** replace static `kable` tables with one `DT::datatable()` per collection (GSEA) or per collection×direction (ORA), same `Buttons` export extension as the DEG table. Show **all** significant sets (`padj < 0.05`), not a fixed top-N — a hardcoded top-15/20 cap defeats the point of an interactive, searchable table when a collection like C5 GO:BP can have hundreds of hits. Header each table with a count like "N significant / M tested" for context. Rendering multiple `DT` widgets from a loop over sheet names in one chunk requires `results='asis'` and returning `htmltools::tagList(lapply(sheets, \(sh) htmltools::tagList(htmltools::h4(...), DT::datatable(...))))` as the chunk's final value — a bare `for` loop with `print(knitr::kable(...))` only ever shows the last widget.
 
 ## Final submission instructions
 
@@ -483,11 +595,15 @@ After the reports are rendered, write a standalone `{WD_NAME}_summary_report.htm
 Submission order:
   sbatch {PCLI_FLAG}run_01_import_qc.sh
   # Review 01_import_qc.html — check boxplots, PCA (biology vs QC overlays), sample grouping
+  # Flag low or odd samples and wait for the user's go-ahead. To exclude one: set
+  # Include = No and ExcludeReason in the samples sheet, then re-run run_01.
   sbatch {PCLI_FLAG}run_02_deg.sh
-  # Review volcano plots and *_assembled.xlsx
+  # Review dispersion and MA plots, summary() output, volcano plots and *_assembled.xlsx
   sbatch {PCLI_FLAG}run_03_gsea.sh     # if requested
   sbatch {PCLI_FLAG}run_04_dtu.sh      # if requested (paired-end only; needs only the 01 checkpoint)
 ```
+
+After each job, check its log for errors before calling it successful. When all are done, make sure `{RESULTS_DIR}/RUN_INFO.txt` also records the inputs, container image, seed, design formula, contrasts, cutoffs, excluded samples with reasons, MSigDB version and any job IDs.
 
 ---
 
@@ -521,14 +637,16 @@ Submission order:
 - Purpose: colour exploratory PCA by each QC metric (`plotPCA(vsd, intgroup = "PctDup")` etc.) to distinguish biological from technical PCs.
 
 ### apeglm / Wald statistic
-- `lfcShrink(type = "apeglm")` needs `coef = <name from resultsNames(dds)>` (not a `contrast`), and it **drops the `stat` column**. Recover the Wald statistic from `dds@rowRanges@elementMetadata[, paste0("WaldStatistic_", coef)]` and keep it — it is the correct GSEA ranking metric (captures effect size + significance), not log2FC.
+- `lfcShrink(type = "apeglm")` needs `coef = <name from resultsNames(dds)>` (not a `contrast`). For a baseline other than the reference level, `relevel` and re-run `DESeq()` so the coefficient exists (Step 12 item 5).
+- **Always pass `res = results(d, name = coef, alpha = PADJ_SIG)` to `lfcShrink`.** Without `res`, its `padj` comes from `results()` at the default `alpha = 0.1`, which tunes independent filtering to the wrong cutoff.
+- apeglm output **has no `stat` column**; copy `res$stat` into it and keep it — the Wald statistic is the correct GSEA ranking metric (captures effect size + significance), not log2FC.
 
 ### GSEA
 - Prefer in-R `fgsea` ranked by Wald `stat` over the external Java preranked GSEA — self-contained and reproducible inside the container.
 - Collections are a **per-project biology choice** — always ask, never hardcode Hallmark.
 - **msigdbr current API:** `collection=` / `subcollection=` (not `category`/`subcategory`). **Mouse:** `db_species = "HS", species = "Mus musculus"` — msigdbr ortholog-maps the human DB to mouse symbols (the mouse-native DB is typically not installed). Columns: `gs_name`, `gene_symbol`.
 - **`C2:CP` spans multiple subcollections — never query `subcollection = "CP"` alone.** Canonical pathways are split into `CP`, `CP:BIOCARTA`, `CP:KEGG_LEGACY`, `CP:KEGG_MEDICUS`, `CP:PID`, `CP:REACTOME`, `CP:WIKIPATHWAYS`; an exact `"CP"` match silently returns only ~17 sets instead of the ~3,000+ across all canonical-pathway sources (observed directly: a run using exact-match `"CP"` tested 17 sets, and after fixing to `grepl("^CP", gs_subcollection)` tested 3,094 sets with a materially different significant-set count). Fetch the whole `C2` collection and filter subcollection names with a `"^CP"` prefix match instead (excludes `CGP`, which is a different category — chemical/genetic perturbations, not canonical pathways).
-- **msigdbr 26.x downloads gene-set data at runtime** (the `msigdbdf` data package), so the GSEA render needs internet on the compute node. On offline-compute clusters, pre-seed the `msigdbdf` cache or bake it into the image before submitting `run_03`, or it will hang on the first `msigdbr()` call.
+- **msigdbr downloads gene-set data at runtime** (24.1.0 and later), so the first GSEA render needs internet on the compute node. On an offline cluster, run the Rmd's `msigdbr()` calls once on a node with internet, with the same image and home directory, before submitting `run_03`.
 - `GseaVis::gseaNb` chunks need `fig.width >= 14` or the p-value table is cropped.
 
 ### Differential transcript usage (DTU)
@@ -545,7 +663,7 @@ Submission order:
 - Do **not** `source('Rcode/data_formatting_tools.R')` etc. — those IGB helpers are not assumed present. Inline only the functions actually used (MPG loop, volcano builder). The example Rmds source them but barely call them; everything needed is standard `tximport`/`DESeq2`/`edgeR`/`ggplot`.
 
 ### Figures
-- **Exploratory PCA panel**: build `dds`/`vst` in one chunk, plot in a second chunk with `fig.width=5, fig.height=4, out.width="33%", fig.show="hold"` so the Condition + per-QC-metric PCAs tile 3-per-row. Stacking them at full `fig.height` leaves large vertical gaps between plots.
+- **Exploratory PCA panel**: build `dds_qc`/`vst` in one chunk, plot in a second chunk with `fig.width=7, fig.height=6, out.width="50%", fig.show="hold"` so the Condition + per-QC-metric PCAs tile 2-per-row. Stacking them at full `fig.height` leaves large vertical gaps between plots.
 - Volcano: conventional orientation (`log2FC` on x, `-log10(padj)` on y); `NA padj → 1`, `NA log2FC → 0`, ceiling tiny padj (`< 1e-20 → 1e-20`, which auto-caps the y-axis at 20 — not a manual `ylim`). Colour Up=`LFC>1 & padj<0.05` red / Down=`LFC<-1 & padj<0.05` blue / ns grey, dashed guides at `±1` and `-log10(0.05)`. **Label only the top N≈20 genes by `abs(.stat)`** (Wald), never a LFC/padj threshold — thresholds over-label large DEG sets into an unreadable mass.
 - Unicode labels (e.g. Δ for deletion genotypes) need `library(showtext); showtext_auto()` before `ggsave`.
 - `ggsave(..., dpi = 300)` for figures destined for slides/supplements.

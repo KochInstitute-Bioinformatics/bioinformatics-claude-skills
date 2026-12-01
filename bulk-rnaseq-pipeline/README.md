@@ -28,9 +28,9 @@ Then invoke it in Claude Code:
 | Singularity/Apptainer | Loaded via `SINGULARITY_LOAD` in the site config (tested with 3.5) |
 | Container image | `BULK_IMAGE` (default `yannvrb56/bulkrnaseq:latest`; Dockerfile in [`containers/bulkrnaseq`](../containers/bulkrnaseq)), SIF stored in `SIF_DIR` |
 | Starting data | nf-core/rnaseq `star_salmon` output — per-sample `quant.sf` + multiqc general stats |
-| Internet access | Required from compute node for `msigdbr` 26.x (fetches gene-set data at runtime) if GSEA is used |
+| Internet access | Required from the compute node on the first GSEA run (`msigdbr` downloads the gene-set data at runtime) |
 
-The container bundles tximport, DESeq2, edgeR, apeglm, fgsea, msigdbr (26.x), GseaVis, DRIMSeq, DEXSeq, stageR, openxlsx, tidyverse, matrixStats, ggrepel, showtext, and pandoc.
+The container bundles tximport, DESeq2, edgeR, apeglm, fgsea, msigdbr, GseaVis, DRIMSeq, DEXSeq, stageR, openxlsx, tidyverse, matrixStats, ggrepel, showtext, ComplexHeatmap, plotly, DT, and pandoc.
 
 ---
 
@@ -39,10 +39,10 @@ The container bundles tximport, DESeq2, edgeR, apeglm, fgsea, msigdbr (26.x), Gs
 The skill is a guided wizard that detects your nf-core/rnaseq output, **confirms the library mode**, collects analysis settings, and writes one R Markdown report per stage plus a matching SLURM script. Stages:
 
 ### Rmd 01 — Import, Annotation & QC
-`tximport` of the per-sample `quant.sf` files to gene level, annotation from nf-core's `salmon.merged.tx2gene.tsv` + a streaming-awk `gene_biotype` map, a curated multiqc QC join, expressed-protein-coding filtering (MPG + `LowExpLowVar`), QC boxplots, and exploratory PCA coloured by both biology and each QC metric. Saves a checkpoint RDS.
+`tximport` of the per-sample `quant.sf` files to gene level, annotation from nf-core's `salmon.merged.tx2gene.tsv` + a streaming-awk `gene_biotype` map, a curated multiqc QC join, expressed-protein-coding filtering (MPG + `LowExpLowVar`), QC boxplots, and exploratory PCA coloured by both biology and each QC metric. The sample sheet's `Include` and `ExcludeReason` columns drop samples (a reason is required): excluded samples stay in the PCA and leave every later step. Saves a checkpoint RDS.
 
 ### Rmd 02 — Differential Expression
-Builds `dds` (mode-branched — see below), runs DESeq2, per-contrast `lfcShrink(apeglm)` with the Wald `stat` recovered for ranking, volcano plots (top-N labelled by `abs(stat)`), a DEG summary table, a multi-sheet supplemental workbook, and GEO-ready processed-data matrices.
+Checks the design (missing values, confounding, rank, residual degrees of freedom), builds `dds` (mode-branched — see below) with your design formula, runs DESeq2, and shows dispersion, MA and `summary()` diagnostics. Each contrast (test vs any baseline) gets `lfcShrink(apeglm)` with `padj` computed at the reporting cutoff and the Wald `stat` kept for ranking. Also volcano plots (top-N labelled by `abs(stat)`), a DEG summary table, a multi-sheet supplemental workbook, GEO-ready processed-data matrices, optional counts-of-interest plots and heatmap, and a `deg_checkpoint.rds`.
 
 ### Rmd 03 — GSEA *(optional)*
 In-R `fgsea` ranked by the DESeq2 Wald statistic, over user-chosen **MSigDB collections** (per-project biology choice — never hardcoded Hallmark), NES plots, leading-edge tables, and optional `GseaVis::gseaNb` enrichment curves.
@@ -77,9 +77,10 @@ Getting the mode wrong silently corrupts every downstream fold change, so it is 
 | `{date}_{project}_01_import_qc.Rmd` … `_04_dtu.Rmd` | One R Markdown per analysis stage |
 | `run_01_import_qc.sh` … `run_04_dtu.sh` | Matching SLURM submission scripts |
 | `ref/tx2gene.tsv`, `ref/gene2typesym.tsv` | Staged annotation (transcript→gene, gene→biotype/symbol) |
-| `results/{date}_{project}/` | Rendered HTML reports, checkpoint RDS, xlsx tables, GEO matrices, figures |
+| `results/{YYYY-MM-DD}_{project}/` | Rendered HTML reports, checkpoint RDS, xlsx tables, GEO matrices, figures |
 | `*_supplemental.xlsx`, `*_DEG_summary.xlsx`, `*_GSEA_fgsea.xlsx`, `*_DTU_results.xlsx` | Per-gene table, DEG counts, GSEA leading-edge sheets, DTU gene/transcript tables |
 | `{project}_summary_report.html` | Standalone summary with links to all outputs |
+| `*_sessionInfo.txt`, `RUN_INFO.txt` | R package versions per stage and a record of the run |
 
 ---
 
@@ -89,8 +90,9 @@ Getting the mode wrong silently corrupts every downstream fold change, so it is 
 # (add `-p <partition>` to each command if QUEUE_ON_CLI=yes)
 sbatch run_01_import_qc.sh
 # Review 01_import_qc.html — boxplots, PCA (biology vs QC overlays), sample grouping
+# To exclude a sample: set Include = No and ExcludeReason in the sample sheet, re-run run_01
 sbatch run_02_deg.sh
-# Review volcano plots and *_supplemental.xlsx
+# Review dispersion and MA plots, summary() output, volcano plots and *_supplemental.xlsx
 sbatch run_03_gsea.sh          # if requested
 sbatch run_04_dtu.sh           # if requested (paired-end only)
 ```
@@ -103,7 +105,7 @@ sbatch run_04_dtu.sh           # if requested (paired-end only)
 - **Singularity/Apptainer**: loaded with the `SINGULARITY_LOAD` line from the site config
 - **Never run R or Singularity on the login node** — use `sbatch` (or `srun`/`salloc` for debugging).
 - Packages are baked into the container image (`BULK_IMAGE`) — never `install.packages()` at runtime; rebuild the image to add packages.
-- Raw `quant.sf` and nf-core outputs are read-only; all outputs go to `results/{date}_{project}/`.
+- Raw `quant.sf` and nf-core outputs are read-only; all outputs go to `results/{YYYY-MM-DD}_{project}/`.
 
 ---
 
@@ -116,9 +118,12 @@ Hard-won lessons baked into the skill so you don't rediscover them:
 - **Prefer nf-core's `salmon.merged.tx2gene.tsv`** for `tx2gene` (exact-matched to the quantified transcripts, no version mismatch).
 - **Filtered nf-core GTFs have no top-level `gene` lines** — `gene_biotype` is extracted from `transcript` lines with streaming awk, never `rtracklayer::import` (multi-GB → OOM risk).
 - **QC join** drops per-read ` Read 1`/` Read 2` sub-rows and asserts non-NA to catch sample-name mismatches loudly.
-- **apeglm drops the `stat` column** — the Wald statistic is recovered from `dds@rowRanges` and used as the GSEA ranking metric.
+- **apeglm drops the `stat` column** — the Wald statistic is copied from `results()` and used as the GSEA ranking metric.
+- **`lfcShrink()` is given `res = results(..., alpha = <cutoff>)`** — otherwise its `padj` is computed at the default `alpha = 0.1`.
+- **A baseline other than the reference level** is handled by releveling and re-fitting, so `apeglm` still has a coefficient.
+- **Seeds and versions** — every Rmd sets a seed (`fgsea` samples at random) and saves `sessionInfo()`.
 - **Volcano labelling** ranks by `abs(stat)` (top ~20), not a LFC/padj threshold, to avoid an unreadable wall of labels on large DEG sets.
-- **msigdbr 26.x** uses `collection=`/`subcollection=` and fetches data at runtime (needs internet); for mouse it ortholog-maps from the human DB (`db_species = "HS"`).
+- **msigdbr** is called with `collection=`/`subcollection=` and downloads data at runtime (needs internet); for mouse it ortholog-maps from the human DB (`db_species = "HS"`).
 - **DTU (Rmd 04)** uses transcript-level `scaledTPM` counts through DRIMSeq → DEXSeq → stageR and reports the stageR-adjusted calls; paired-end only.
 - **Namespace masking** — load DESeq2/Bioc before tidyverse so dplyr verbs win; `cache = FALSE` in every Rmd (chunks mutate a shared `assembleDat`).
 
@@ -128,5 +133,14 @@ Hard-won lessons baked into the skill so you don't rediscover them:
 
 - Starts specifically from nf-core/rnaseq `star_salmon` output (`quant.sf`); other quantifiers require adapting the import step.
 - If no GTF is reachable, the `gene_biotype` protein-coding filter is skipped (with a warning).
-- GSEA on clusters with offline compute nodes requires pre-seeding the `msigdbdf` cache (or baking it into the image) before submitting `run_03`.
+- GSEA on clusters with offline compute nodes requires running the `msigdbr()` calls once on a node with internet (same image and home directory) before submitting `run_03`.
 - The mouse-native MSigDB is not bundled — GSEA uses human→mouse ortholog mapping.
+- The DTU model does not adjust for design covariates.
+- The contrast loop tests levels of one factor; an interaction term has to be tested by its coefficient name.
+- Over-representation analysis (ORA) is not generated.
+
+---
+
+## Tested versions
+
+The R code blocks for sample exclusion, design checks, contrasts, counts-of-interest plots, heatmap and checkpoint were rendered on nf-core/rnaseq 3.26.0 (paired-end) and 3.27.0 (3′ DGE) output with DESeq2 1.50.2. The GSEA, DTU and report stages were not re-tested in that revision.
