@@ -58,8 +58,9 @@ If the file or a needed key is missing, ask the user for the value (an empty ans
 
 Run `pwd` to record `{CWD}`. Derive:
 - `{WD_NAME}` = basename of `{CWD}`
-- `{TODAY_YYMMDD}` = today's date as `YYMMDD`
-- `{RESULTS_DIR}` = `{CWD}/results/{TODAY_YYMMDD}_{WD_NAME}`
+- `{TODAY_YYMMDD}` = today's date as `YYMMDD` (Rmd file names)
+- `{TODAY_ISO}` = today's date as `YYYY-MM-DD` (results folder)
+- `{RESULTS_DIR}` = `{CWD}/results/{TODAY_ISO}_{WD_NAME}`
 
 Inform the user:
 ```
@@ -122,6 +123,7 @@ Store as `{ENTRY_POINT}`.
 **Auto-detect samples** based on entry point. Show the user a table of detected samples. Ask for:
 1. The condition/group for each sample
 2. Which cell populations were sorted (e.g. CD45+, EpCAM+, GFP+) — this affects annotation reference choice
+3. Optional sample-level covariates to adjust for in the DEG models (e.g. `Sex`, `Batch`). Each must have one value per sample. Store them as columns of the sample metadata and in `{COVARS}` (empty if none).
 
 Validate: conditions cannot have spaces. Warn if all samples are in one condition (no DEG possible).
 
@@ -153,7 +155,7 @@ Store as `{RESOLUTION}`.
 
 ## Step 7 — Annotation references
 
-All annotation methods are always run (SingleR, scType, Azimuth, ACT). The only choices are which references to use.
+SingleR, scType and Azimuth are always run; ACT only if the user agrees (below). The other choices are which references to use.
 
 **SingleR reference — always ask two things:**
 
@@ -164,7 +166,9 @@ All annotation methods are always run (SingleR, scType, Azimuth, ACT). The only 
 
 **Azimuth reference:** Ask which reference to use. Common: `pbmcref` (PBMC/immune), `bonemarrowref`, `lungref`, `kidneyref`, `heartref`, `mousecortexref`. Say `none` to skip. Note: `pbmcref` is a human PBMC reference and is poor for epithelial/stromal cell types.
 
-Store as `{SINGLER_REF1}`, `{SINGLER_REF2}` (or NULL), `{SCTYPE_TISSUE}`, `{AZIMUTH_REFERENCE}`.
+**ACT (external web tool) — always ask:** "ACT is an online tool: you would upload the cluster marker gene lists from your data to https://www.thecellvision.org/celltype/. Use it? [yes / no]". Do not assume. The skill never uploads anything itself; with `no`, no ACT file is written.
+
+Store as `{SINGLER_REF1}`, `{SINGLER_REF2}` (or NULL), `{SCTYPE_TISSUE}`, `{AZIMUTH_REFERENCE}`, `{USE_ACT}`.
 
 ---
 
@@ -172,8 +176,8 @@ Store as `{SINGLER_REF1}`, `{SINGLER_REF2}` (or NULL), `{SCTYPE_TISSUE}`, `{AZIM
 
 **Differential abundance (propeller) is always run** in Rmd 05 — no need to ask. It needs ≥2 biological replicates per condition; warn if not met.
 
-Ask: "Which DEG comparisons?" and "Which method: pseudobulk DESeq2 or Wilcoxon FindMarkers?"
-Recommend pseudobulk DESeq2 when ≥2 biological replicates per condition.
+Ask: "Which DEG comparisons?" (each as test vs reference, e.g. `Treated vs Control`; with 3+ conditions list every pair wanted) and "Which method: pseudobulk DESeq2 or Wilcoxon FindMarkers?"
+Recommend pseudobulk DESeq2 when ≥2 biological replicates per condition. Store the pairs as `{DEG_COMPARISONS}` (a list of `c(test, ref)`); the differential-abundance step uses the same pairs.
 
 Ask which optional downstream modules to generate (multi-select):
 1. **GSEA** (clusterProfiler / fgsea / msigdbr) on DEG results — ranked by Wald statistic. Ask which cell type(s) to rank, **and which MSigDB collections to test** — this depends on the biology and should be chosen per project. Offer (multi-select), with guidance:
@@ -215,18 +219,46 @@ Ask for author name and project title for Rmd headers.
 
 Write `{TODAY_YYMMDD}_{WD_NAME}_01_dataImport.Rmd`:
 
+**Every stage Rmd (01–08 and the report)** ends with this chunk (`{NN}` = stage number, or `report`), so the package versions of each run are kept:
+```r
+si <- sessionInfo()
+writeLines(capture.output(si), file.path(OUT, "{WD_NAME}_{NN}_sessionInfo.txt"))
+si
+```
+
 Key sections:
 1. **Gene symbol conversion** (if starting from Seurat RDS with Ensembl IDs): load `features.tsv.gz` to build an Ensembl → symbol map, then after loading each RDS extract the counts matrix, rename rows from Ensembl IDs to gene symbols using `make.unique(feat_map$gene_symbol[match(ens_ids, feat_map$ensembl_id)])`, and rebuild with `CreateSeuratObject(counts = counts_mat)`. Do this BEFORE calculating percent.mt — otherwise `^mt-` will match nothing and all cells will show 0% MT.
 2. Add metadata: `orig.ident`, `Condition`, `CellPop`, `percent.mt`, `l2.n_feature`, `l2.n_count`
-3. **MAD-based per-sample QC filter** with 5% floor on max_mt: `max_mt <- max(min(100, med_mt + 3 * mad_mt), 5)` — the floor prevents CellBender-corrected data (near-zero MT) from filtering all cells
-4. **scDblFinder** via direct SCE construction (never use `as.SingleCellExperiment()` or `DietSeurat()` — both call defunct `PackageCheck()`):
+3. **MAD-based per-sample QC thresholds** (`min_feat` and `max_feat` on `nFeature_RNA`, and `max_mt` with a 5% floor: `max_mt <- max(min(100, med_mt + 3 * mad_mt), 5)` — the floor prevents CellBender-corrected data (near-zero MT) from flagging all cells). **Flag the cells that fail; do not remove them here.** Removal happens in Rmd 02 only after the user approves it (QC gate below):
    ```r
-   counts_mat <- GetAssayData(obj, assay = "RNA", layer = "counts")
+   obj$qc_low_features  <- obj$nFeature_RNA <= min_feat
+   obj$qc_high_features <- obj$nFeature_RNA >= max_feat
+   obj$qc_high_mt       <- obj$percent.mt   >= max_mt
+   obj$qc_flag          <- obj$qc_low_features | obj$qc_high_features | obj$qc_high_mt
+   ```
+4. **scDblFinder** via direct SCE construction (never use `as.SingleCellExperiment()` or `DietSeurat()` — both call defunct `PackageCheck()`). Score the cells that pass item 3; flagged cells get `NA`:
+   ```r
+   ok <- !obj$qc_flag
+   counts_mat <- GetAssayData(obj, assay = "RNA", layer = "counts")[, ok]
    sce <- SingleCellExperiment::SingleCellExperiment(assays = list(counts = counts_mat))
    sce <- scDblFinder(sce)
+   m <- match(colnames(obj), colnames(sce))
+   obj$scDblFinder.class <- as.character(sce$scDblFinder.class)[m]
+   obj$scDblFinder.score <- sce$scDblFinder.score[m]
    ```
-5. Save each sample to `qc_rds/{sample_id}.seurat.rds` using exact sample IDs as filenames.
-6. Save `QC_adaptive_thresholds.csv` with n_before, n_after, min_feat, max_feat, max_mt per sample.
+5. Save **every** cell of each sample, flags included, to `qc_rds/{sample_id}.seurat.rds` using exact sample IDs as filenames.
+6. Save `QC_adaptive_thresholds.csv`, one row per sample (start from `QC_summary <- NULL`, add one row per sample):
+   ```r
+   QC_summary <- rbind(QC_summary, data.frame(
+     sample_id = sid, n_cells = ncol(obj),
+     n_low_features = sum(obj$qc_low_features), n_high_features = sum(obj$qc_high_features),
+     n_high_mt = sum(obj$qc_high_mt), n_flagged = sum(obj$qc_flag),
+     n_doublets = sum(obj$scDblFinder.class == "doublet", na.rm = TRUE),
+     med_umi = median(obj$nCount_RNA), med_genes = median(obj$nFeature_RNA), med_mt = median(obj$percent.mt),
+     min_feat = min_feat, max_feat = max_feat, max_mt = max_mt))
+   ```
+
+**QC gate — stop after Rmd 01 has run and before generating or running Rmd 02.** Read `QC_adaptive_thresholds.csv` and show the user the per-sample table. Flag samples that stand out from the others (few cells, low median UMIs or genes, high flagged or doublet fraction). Say what removing the flagged cells and the doublets would change, per sample (cells before → after). Then ask: "Remove the flagged cells? Remove the doublets?" Store the answers as `{APPLY_QC_FLAGS}` and `{REMOVE_DOUBLETS}` (`TRUE`/`FALSE`). Never set either to `TRUE` without the answer.
 
 ---
 
@@ -245,8 +277,21 @@ Key sections:
    merged$S.Score <- colMeans(norm_data[s_present, , drop = FALSE])
    ```
 3. **Rough clustering** for QC visualisation: `split(RNA, orig.ident)` → `SCTransform(glmGamPoi)` → `RunPCA` → `RunUMAP` → `FindClusters(resolution = 0.8)`. This is for inspection only — the integration Rmd will redo SCT from scratch.
-4. **QC plots**: DimPlot by rough.clusters, FeaturePlot for percent.mt / nFeature / doublet score, VlnPlot, cluster QC table with doublet % per cluster.
-5. **Filtering**: Remove doublets (`scDblFinder.class == "singlet"`) only. **Never remove whole clusters** — only per-cell QC filtering is appropriate. The cluster plots are for informational review, not for deciding which clusters to exclude.
+4. **QC plots**: DimPlot by rough.clusters, FeaturePlot for percent.mt / nFeature / doublet score, VlnPlot, cluster QC table with doublet % per cluster; also colour by `qc_flag`.
+5. **Apply the removals the user approved at the QC gate** (Step 11). Define the two constants at the top of the Rmd, written as `FALSE` until the gate is answered, then set from `{APPLY_QC_FLAGS}` and `{REMOVE_DOUBLETS}`. **Never remove whole clusters** — only per-cell removal is appropriate; the cluster plots are for informational review, not for deciding which clusters to exclude.
+   ```r
+   APPLY_QC_FLAGS  <- FALSE   # set from the QC gate answer
+   REMOVE_DOUBLETS <- FALSE   # set from the QC gate answer
+   is_doublet <- !is.na(merged$scDblFinder.class) & merged$scDblFinder.class == "doublet"
+   remove <- rep(FALSE, ncol(merged))
+   if (APPLY_QC_FLAGS)  remove <- remove | merged$qc_flag
+   if (REMOVE_DOUBLETS) remove <- remove | is_doublet
+   write.csv(data.frame(cell = colnames(merged)[remove], sample = merged$orig.ident[remove],
+                        qc_flag = merged$qc_flag[remove], doublet = is_doublet[remove]),
+             file.path(OUT, "QC_removed_cells.csv"), row.names = FALSE)
+   cat("Removing", sum(remove), "of", ncol(merged), "cells\n")
+   merged <- subset(merged, cells = colnames(merged)[!remove])
+   ```
 6. **Gene-level filter**: keep if `rowSums(cm > 0) >= 3` OR `rowMeans(cm) >= 0.005`.
 7. Save `seurat.filtered.rds`.
 
@@ -296,20 +341,31 @@ Key sections:
    The diagnostic print confirms the PCA and metadata dimensions match before calling RunHarmony. If they don't match, it indicates a data integrity problem (e.g. a stale file was loaded in Rmd 02) — fix the data, not the code.
 4. `JoinLayers(assay = "RNA")` → `FindNeighbors(reduction = "harmony")` → `FindClusters(resolution = {RESOLUTION})` → `RunUMAP(reduction = "harmony", reduction.name = "umap.harmony")`.
 5. UMAP plots: by cluster, by Condition, by CellPop, by orig.ident (sample).
-6. **FindAllMarkers checkpoint** — saves the slow FindAllMarkers result for re-use when tweaking ACT format or gene count:
+6. **FindAllMarkers checkpoint** — saves the slow FindAllMarkers result for re-use when tweaking ACT format or gene count. The checkpoint stores a fingerprint of every cell's cluster and of the test settings, and is recomputed when either changes (a new resolution, new filters, other parameters). An older checkpoint without a fingerprint is recomputed once:
    ```r
    MARKERS_CHECKPOINT <- file.path(OUT, "all.markers.rds")
+   mp <- list(only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25, test.use = "wilcox")
+   marker_key <- rlang::hash(list(Idents(seurat.integrated.harmony), mp))
+   all.markers <- NULL
    if (file.exists(MARKERS_CHECKPOINT)) {
-     all.markers <- readRDS(MARKERS_CHECKPOINT)
-   } else {
+     chk <- readRDS(MARKERS_CHECKPOINT)
+     if (identical(attr(chk, "marker_key"), marker_key)) {
+       all.markers <- chk
+     } else {
+       cat("Stale markers checkpoint (clusters or settings changed) — recomputing\n")
+     }
+     rm(chk)
+   }
+   if (is.null(all.markers)) {
      DefaultAssay(seurat.integrated.harmony) <- "RNA"
-     all.markers <- FindAllMarkers(seurat.integrated.harmony, only.pos = TRUE,
-                                   min.pct = 0.25, logfc.threshold = 0.25,
-                                   test.use = "wilcox", verbose = FALSE)
+     all.markers <- FindAllMarkers(seurat.integrated.harmony, only.pos = mp$only.pos,
+                                   min.pct = mp$min.pct, logfc.threshold = mp$logfc.threshold,
+                                   test.use = mp$test.use, verbose = FALSE)
+     attr(all.markers, "marker_key") <- marker_key
      saveRDS(all.markers, MARKERS_CHECKPOINT)
    }
    ```
-7. **ACT input file** — format: one line per cluster, `cluster_X: gene1, gene2, ...` (up to 200 genes, sorted by significance). This is what the ACT online tool at https://www.thecellvision.org/celltype/ expects:
+7. **ACT input file** (only if `{USE_ACT}` is yes; otherwise skip this item and write no ACT file) — format: one line per cluster, `cluster_X: gene1, gene2, ...` (up to 200 genes, sorted by significance). This is what the ACT online tool at https://www.thecellvision.org/celltype/ expects:
    ```r
    act_lines <- all.markers %>%
      filter(p_val_adj < 0.05) %>%
@@ -350,11 +406,11 @@ Key sections:
 
 3. **Azimuth** — `RunAzimuth(reference = "{AZIMUTH_REFERENCE}")`. Wrap in `tryCatch`. Adds `predicted.celltype.l1`, `predicted.celltype.l2`, `predicted.celltype.l2.score`.
 
-4. **ACT output loading** — load `ACT_Annotationresults_top10.txt` from `{RESULTS_DIR}` if present; graceful fallback if missing. Parse: `filter(Order == 1)`, strip `cluster_` prefix from Cluster column.
+4. **ACT output loading** (only if `{USE_ACT}` is yes) — load `ACT_Annotationresults_top10.txt` from `{RESULTS_DIR}` if present; graceful fallback if missing. Parse: `filter(Order == 1)`, strip `cluster_` prefix from Cluster column.
 
 5. **Comparison table** per cluster — one row per cluster, majority label from each tool.
 
-6. **Consensus vote** across all tools that ran. Flag clusters as `uncertain` if `n_agree < 3`. Write `annotation_consensus_per_cluster.xlsx`.
+6. **Consensus vote** across all tools that ran. Flag clusters as `uncertain` if `n_agree < 3`; if fewer than 3 tools ran (no ACT, no Azimuth), every cluster is `uncertain` — say so in the report. Write `annotation_consensus_per_cluster.xlsx`.
 
 7. **RenameIdents scaffold** — auto-generate and `cat()` a ready-to-paste `RenameIdents()` call from consensus labels. Leave the actual call commented out (`# TODO`) for user review.
 
@@ -386,22 +442,30 @@ Key sections:
 8. **Differential abundance — propeller via limma** (always run if ≥2 replicates/condition). **`speckle` is NOT in the image; `limma` is** — use a manual reimplementation of Phipson et al. (2022): arcsine-sqrt-transform per-sample proportions, then a limma moderated t-test.
    ```r
    library(limma)
-   propeller_limma <- function(metadata, celltype_col, sample_col, group_col, ref_group) {
+   propeller_limma <- function(metadata, celltype_col, sample_col, group_col, ref_group, test_group) {
      # as.character() to drop unused factor levels — subsetting to a CellPop keeps
      # phantom levels that create empty rows and break the design matrix.
      samp  <- as.character(metadata[[sample_col]])
      ctype <- as.character(metadata[[celltype_col]])
      grp_v <- as.character(metadata[[group_col]])
-     prop  <- table(samp, ctype); prop <- prop / rowSums(prop)
-     grp   <- factor(grp_v[match(rownames(prop), samp)],
-                     levels = c(ref_group, setdiff(unique(grp_v), ref_group)))
-     y      <- asin(sqrt(t(prop)))            # cell types x samples (limma = genes x samples)
-     fit    <- eBayes(lmFit(y, model.matrix(~grp)), trend = TRUE, robust = TRUE)
-     topTable(fit, coef = 2, number = Inf, sort.by = "P")  # add prop_ratio etc. for output
+     keep  <- grp_v %in% c(ref_group, test_group)       # this comparison's two groups only
+     samp <- samp[keep]; ctype <- ctype[keep]; grp_v <- grp_v[keep]
+     prop <- unclass(table(samp, ctype)); prop <- prop / rowSums(prop)
+     grp  <- factor(grp_v[match(rownames(prop), samp)], levels = c(ref_group, test_group))
+     if (any(table(grp) < 2)) stop("propeller needs at least 2 samples per group: ",
+                                   paste(names(table(grp)), table(grp), collapse = ", "))
+     y   <- asin(sqrt(t(prop)))                         # cell types x samples (limma = genes x samples)
+     fit <- eBayes(lmFit(y, model.matrix(~grp)), trend = TRUE, robust = TRUE)
+     res <- topTable(fit, coef = 2, number = Inf, sort.by = "P")
+     ref_p  <- colMeans(prop[grp == ref_group,  rownames(res), drop = FALSE])
+     test_p <- colMeans(prop[grp == test_group, rownames(res), drop = FALSE])
+     data.frame(celltype = rownames(res), prop_ref = round(ref_p, 4), prop_test = round(test_p, 4),
+                prop_ratio = round(test_p / pmax(ref_p, 1e-6), 3), t_stat = round(res$t, 3),
+                P.Value = signif(res$P.Value, 3), FDR = signif(res$adj.P.Val, 3), row.names = NULL)
    }
    ```
-   Run **separately per sorted CellPop** (e.g. CD45 and EpCAM each) — proportions are compositional within a fraction, so mixing fractions is meaningless. Output columns to match: `celltype, prop_ref, prop_test, prop_ratio, t_stat, P.Value, FDR`; write to `propeller_results.xlsx`.
-   Plot as a volcano with **`log2(prop_ratio)`** on the x-axis (there is no logFC column — `prop_ratio` is test/ref proportion) and `-log10(FDR)` on the y-axis; colour by `FDR < 0.05`.
+   Run it **for each `c(test, ref)` pair in `{DEG_COMPARISONS}`** (the `test_group` / `ref_group` arguments) and **separately per sorted CellPop** (e.g. CD45 and EpCAM each) — proportions are compositional within a fraction, so mixing fractions is meaningless. Add a `comparison` column when stacking the tables; write them to `propeller_results.xlsx`. The transform (arcsine square root) and `eBayes(trend = TRUE, robust = TRUE)` follow the earlier versions of this skill; `speckle::propeller()` defaults to a logit transform with `trend = FALSE`, so results are not interchangeable with it.
+   Plot as a volcano with **`log2(prop_ratio)`** on the x-axis (`prop_ratio` is test/ref proportion) and `-log10(FDR)` on the y-axis; colour by `FDR < 0.05`.
 9. Save as `seurat.annotated.rds` (overwrites the Azimuth-corrupted version with the clean annotated object).
 
 SLURM resources: 64G, 8 CPUs, 2h — no heavy computation, just loading and plotting.
@@ -414,19 +478,45 @@ SLURM resources: 64G, 8 CPUs, 2h — no heavy computation, just loading and plot
 
 Write `{TODAY_YYMMDD}_{WD_NAME}_06_DEG.Rmd`. Load `seurat.annotated.rds`, set `DefaultAssay = "RNA"`, `JoinLayers(assay = "RNA")` first.
 
-**Pseudobulk DESeq2 — the recipe that works** (loop over each cell type):
-1. Aggregate with `group.by = "orig.ident"` **only**, then join `Condition` from metadata separately. Do NOT use `group.by = c("orig.ident","Condition")` — it mangles column names and couples the two factors:
-   ```r
-   bulk <- AggregateExpression(sub, group.by = "orig.ident", assays = "RNA",
-                               return.seurat = FALSE)$RNA
-   colnames(bulk) <- gsub("-", "_", colnames(bulk))  # AggregateExpression turns _ into -
-   ```
-2. **`round(bulk)`** before DESeq2 — `countData` must be integers. These are CellBender-corrected counts, not raw (state this in any methods text).
-3. Require **≥10 cells per sample** for that cell type; drop samples below. Skip the cell type entirely if fewer than 4 samples (or <2 per group) survive.
-4. Gene pre-filter inside DESeq2: `dds <- dds[rowSums(counts(dds) >= 5) >= 2, ]`.
-5. `design = ~Condition`, `contrast = c("Condition", "<test>", "<ref>")` with `factor(levels = c(ref, test))` so the reference is explicit.
-6. Write one CSV per cell type: `DEG/{CellPop}__{celltype}_DESeq2.csv` (keep `gene`, `log2FoldChange`, `stat`, `pvalue`, `padj`). The `stat` (Wald statistic) column is needed for GSEA ranking.
-7. Significance: `padj < 0.05 & abs(log2FoldChange) > 0.25`. Write a `DEG_summary.xlsx` (n_up / n_down per cell type).
+**Pseudobulk DESeq2 — the recipe that works.** Define `PADJ_SIG <- 0.05` once, then loop over each cell type and each `c(test, ref)` pair in `{DEG_COMPARISONS}`; `sub` is the Seurat object of one cell type (after `JoinLayers`), `covars` is `{COVARS}`:
+```r
+pseudobulk_deseq2 <- function(sub, test, ref, covars = character(0), min_cells = 10) {
+  sid <- as.character(sub$orig.ident)
+  # sum raw counts per sample; the columns keep the exact sample IDs
+  cnt  <- GetAssayData(sub, assay = "RNA", layer = "counts")
+  bulk <- as.matrix(cnt %*% Matrix::t(Matrix::fac2sparse(factor(sid))))
+  meta <- unique(sub@meta.data[, c("orig.ident", "Condition", covars), drop = FALSE])
+  stopifnot(!anyDuplicated(meta$orig.ident))      # Condition and covariates must be constant within a sample
+  rownames(meta) <- meta$orig.ident
+  meta  <- meta[colnames(bulk), , drop = FALSE]
+  ncell <- as.integer(table(sid)[colnames(bulk)])
+  keep  <- meta$Condition %in% c(test, ref) & ncell >= min_cells   # only this comparison's groups
+  bulk <- bulk[, keep, drop = FALSE]; meta <- meta[keep, , drop = FALSE]
+  meta$Condition <- factor(meta$Condition, levels = c(ref, test))
+  for (v in covars) if (is.character(meta[[v]])) meta[[v]] <- factor(meta[[v]])
+  meta <- droplevels(meta)
+  if (nrow(meta) < 4 || any(table(meta$Condition) < 2)) return(NULL)   # skip this cell type
+  design <- as.formula(paste("~", paste(c(covars, "Condition"), collapse = " + ")))
+  mm <- model.matrix(design, meta)
+  if (qr(mm)$rank < ncol(mm) || nrow(mm) <= ncol(mm)) {
+    message("Design not estimable for this cell type (confounded covariate or too few samples) — skipped")
+    return(NULL)
+  }
+  dds <- DESeqDataSetFromMatrix(round(bulk), meta, design)
+  dds <- dds[rowSums(counts(dds) >= 5) >= 2, ]
+  dds <- DESeq(dds, quiet = TRUE)
+  res <- results(dds, contrast = c("Condition", test, ref), alpha = PADJ_SIG)   # alpha = the cutoff used below
+  data.frame(gene = rownames(res), as.data.frame(res)[, c("log2FoldChange", "stat", "pvalue", "padj")], row.names = NULL)
+}
+```
+- **Why not `AggregateExpression`:** it renames the columns (`_` becomes `-`, and a name that starts with a digit gets a `g` prefix), and a `gsub` back corrupts IDs that really contain a hyphen, so the metadata join silently loses samples. Summing the counts directly keeps the IDs exact.
+- **Only the two groups of the comparison enter each model.** With 3+ conditions a single `factor(levels = c(ref, test))` would turn the other samples into `NA` and DESeq2 would stop.
+- `round(bulk)` — `countData` must be integers. These are CellBender-corrected counts, not raw (state this in any methods text).
+- Require **≥10 cells per sample** for that cell type; skip the cell type if fewer than 4 samples (or <2 per group) survive.
+- `results(..., alpha = PADJ_SIG)` — without `alpha`, DESeq2 tunes its independent filtering to 0.1, not to the 0.05 cutoff used for the calls.
+- Covariates are optional (`{COVARS}`); with none, the model is `~ Condition`. If the design is not estimable the cell type is skipped with a message — tell the user which ones, and do not drop a covariate without asking.
+6. Write one CSV per cell type and comparison: `DEG/{CellPop}__{celltype}__{test}_vs_{ref}_DESeq2.csv` (keep `gene`, `log2FoldChange`, `stat`, `pvalue`, `padj`). The `stat` (Wald statistic) column is needed for GSEA ranking.
+7. Significance: `padj < 0.05 & abs(log2FoldChange) > 0.25`. Write a `DEG_summary.xlsx` (n_up / n_down per cell type and comparison).
 
 **Wilcoxon alternative** (if <2 replicates): `FindMarkers(test.use = "wilcox")` per cell type, `DefaultAssay = "RNA"`, `JoinLayers` first.
 
@@ -519,6 +609,8 @@ singularity exec \
     )"
 ```
 
+In each script, save the render's exit status right after `singularity exec` (`status=$?`), append a dated section to `${OUT}/RUN_INFO.txt` (date, host, job id if there is one, container image, Rmd rendered, seed 42), and end with `exit $status` so a failed render still fails the job. If a `repro-record` skill is installed, use its capture block for the record.
+
 Scripts: `run_01_dataImport.sh`, `run_02_qc.sh`, `run_03_integration.sh`, `run_04_celltypeAssignment.sh`, `run_05_finalAnnotation.sh`, and (if requested) `run_06_DEG.sh`, `run_07_<celltype>_GSEA.sh`, `run_08_LR_LIANA.sh`.
 
 Rmd 02 QC can use half the memory/CPUs of the integration step (no Harmony needed).
@@ -558,14 +650,16 @@ Files written:
 
 Submission order:
   sbatch {PCLI_FLAG}run_01_dataImport.sh
-  # Wait for completion, then:
+  # Wait for completion, then the QC gate: review QC_adaptive_thresholds.csv per sample.
+  # Flag low or odd samples, say what removing flagged cells and doublets would change,
+  # and wait for the user's answer. Then set APPLY_QC_FLAGS and REMOVE_DOUBLETS in Rmd 02.
   sbatch {PCLI_FLAG}run_02_qc.sh
   # Review 02_qc.html — check QC plots, verify cell counts look right
   # Then:
   sbatch {PCLI_FLAG}run_03_integration.sh
-  # While 03 runs: submit ACT_cluster_input_harmony.txt to
+  # Only if the user chose ACT: while 03 runs, the user submits ACT_cluster_input_harmony.txt to
   #   https://www.thecellvision.org/celltype/
-  # Save ACT result as ACT_Annotationresults_top10.txt in results dir
+  #   and saves the result as ACT_Annotationresults_top10.txt in the results dir
   sbatch {PCLI_FLAG}run_04_celltypeAssignment.sh
   # Review annotation_consensus_per_cluster.xlsx
   # Fill in harmony.clusters_consensus.txt with your final cell type labels
@@ -576,12 +670,14 @@ Submission order:
   sbatch {PCLI_FLAG}run_08_LR_LIANA.sh
 ```
 
+After each job, check its log for errors before calling it successful. When all are done, make sure `{RESULTS_DIR}/RUN_INFO.txt` also records the inputs, container image, seed, QC thresholds, what was removed at the QC gate and by whose decision, annotation references, DEG design and comparisons, and any job IDs.
+
 ---
 
 ## Notes for the assistant
 
 ### Cluster-based analysis
-- **Never exclude whole clusters from QC.** Only per-cell filtering is appropriate (percent.mt, nFeature, doublet score). The cluster QC plots in Rmd 02 are for informational review only.
+- **Never exclude whole clusters from QC.** Only per-cell filtering is appropriate (percent.mt, nFeature, doublet score), and only after the user has approved it at the QC gate. The cluster QC plots in Rmd 02 are for informational review only.
 - **BAD_CLUSTERS parameter is banned** from the pipeline. Remove it entirely.
 
 ### Gene naming
@@ -612,6 +708,7 @@ Submission order:
 - The rough clustering in Rmd 02 QC can also use this pattern, or use standard `NormalizeData` → `ScaleData` — either works for the QC step.
 
 ### ACT file format
+- ACT is an external service and the file holds marker genes from the user's data: write it only if the user answered yes in Step 7, and let the user do the upload.
 - The ACT online tool (https://www.thecellvision.org/celltype/) expects: one line per cluster, format `cluster_X: gene1, gene2, gene3, ...` Up to 200 genes per cluster, sorted by significance. This is NOT a tabular format.
 - Always use `ungroup()` before `select()` in dplyr chains that had a `group_by()` — otherwise the grouping variable persists as an extra column in the output.
 - When submitting to ACT, select the relevant tissue (e.g. "Colon" for colorectal data) and the correct species.
@@ -632,18 +729,20 @@ Submission order:
 ### Checkpoints
 - Add two checkpoints in the integration Rmd:
   1. After SCTransform + RunPCA (most expensive step: ~30–60 min on 50k cells). Auto-invalidate by comparing cell count.
-  2. After FindAllMarkers (can take 30–90 min). This allows tweaking ACT format or gene count thresholds without re-running the marker test.
+  2. After FindAllMarkers (can take 30–90 min). This allows tweaking ACT format or gene count thresholds without re-running the marker test. It is valid only for the clusters and test settings it was computed from, so it carries a fingerprint of both and is recomputed when they change (Step 13 item 6). Comparing only the set of cluster names is not enough: a new resolution or new filters can give the same names with different cells.
 - Document in each checkpoint how to force a re-run (delete the `.rds` file).
 
 ### Differential abundance (propeller)
 - **`speckle` is NOT in the image** — do not call `speckle::propeller()`. Use the manual limma reimplementation (arcsine-sqrt + `eBayes(trend=TRUE, robust=TRUE)`); `limma` is installed.
 - Use `as.character()` on the metadata columns before `table()` — subsetting to a CellPop leaves phantom factor levels that break the design matrix.
 - Run **per sorted CellPop separately** (proportions are compositional within a fraction).
-- Output has **no logFC column** — use `log2(prop_ratio)` (test/ref) for volcano x-axes. Columns: `celltype, prop_ref, prop_test, prop_ratio, t_stat, P.Value, FDR`.
+- The function returns the columns `celltype, prop_ref, prop_test, prop_ratio, t_stat, P.Value, FDR` itself — use `log2(prop_ratio)` (test/ref) for volcano x-axes.
+- One call compares two groups: run it once per `c(test, ref)` pair; with 3+ groups it never silently tests only one.
 
 ### Pseudobulk DESeq2
-- Aggregate with `group.by = "orig.ident"` only, join `Condition` separately. `AggregateExpression` converts `_` → `-` in column names — fix with `gsub`.
+- Sum the counts per sample with the matrix product in Step 16, not `AggregateExpression` (it renames sample IDs).
 - `round()` the aggregated matrix before DESeq2 (integer requirement). These are CellBender-corrected counts, not raw — say so in methods.
+- Only the two groups of each comparison enter each model; pass `alpha = PADJ_SIG` to `results()`.
 - Require ≥10 cells/sample for a cell type; skip the cell type if <4 samples (or <2/group) survive.
 - Keep the `stat` (Wald) column in output CSVs — it is the correct GSEA ranking metric.
 
@@ -683,5 +782,6 @@ Submission order:
 - `set.seed(42)` immediately before every `RunUMAP` and `RunHarmony`.
 - FindAllMarkers: always `DefaultAssay = "RNA"` with `JoinLayers` first.
 - Raw CellRanger / h5ad files are read-only. Write all outputs to `{RESULTS_DIR}`.
+- **Never remove cells (low quality, doublets) or send data to an outside service without the user's answer** — the QC gate (Step 11) and the ACT question (Step 7) exist for that.
 - Always install packages in the Docker image — never suggest `install.packages()` at runtime.
 - `gh` CLI is not available on this cluster.

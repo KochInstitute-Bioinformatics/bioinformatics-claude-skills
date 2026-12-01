@@ -39,22 +39,22 @@ The container bundles Seurat v5, Harmony, scDblFinder, SingleR, scType, DESeq2, 
 The skill is a guided wizard that detects your input data, collects analysis settings, and writes one R Markdown report per processing stage plus a matching SLURM script for each. Stages:
 
 ### Rmd 01 — Data Import & QC
-Per-sample processing: Ensembl→symbol gene name conversion (if needed), QC metrics, adaptive MAD-based per-sample filtering (with a mito floor for CellBender data), and scDblFinder doublet scoring. Saves one cleaned RDS per sample.
+Per-sample processing: Ensembl→symbol gene name conversion (if needed), QC metrics, adaptive MAD-based per-sample thresholds (with a mito floor for CellBender data), and scDblFinder doublet scoring. Cells that fail the thresholds are **flagged, not removed**. Saves one RDS per sample with all cells and the flags, plus a per-sample QC table. The skill then stops at a **QC gate**: it shows the table, flags samples that stand out, says what removing flagged cells and doublets would change, and asks before anything is removed.
 
 ### Rmd 02 — Merge & QC Review
-Merges all samples, manual cell-cycle scoring, rough clustering **for QC inspection only** (no integration), and per-cell filtering (doublet removal — never whole-cluster exclusion). Saves the filtered object.
+Merges all samples, manual cell-cycle scoring, rough clustering **for QC inspection only** (no integration), and removes only the cells you approved at the QC gate (flagged cells and/or doublets — never whole clusters), listing them in `QC_removed_cells.csv`. Saves the filtered object.
 
 ### Rmd 03 — Integration
-SCTransform on split layers → PCA → **Harmony** integration → clustering → UMAP → FindAllMarkers. Generates the **ACT** cluster input file for the CellVision online annotation tool. Includes checkpoints for the expensive SCT+PCA and FindAllMarkers steps.
+SCTransform on split layers → PCA → **Harmony** integration → clustering → UMAP → FindAllMarkers. Generates the **ACT** cluster input file for the CellVision online annotation tool only if you choose to use that external service. Includes checkpoints for the expensive SCT+PCA and FindAllMarkers steps; the markers checkpoint is recomputed when the clusters or test settings change.
 
 ### Rmd 04 — Cell Type Assignment
-Consensus annotation across **SingleR** (one or two references), **scType** (organ-level tissue context), **Azimuth**, and **ACT**. Produces a per-cluster comparison table and consensus vote, plus an auto-generated `RenameIdents` scaffold for review.
+Consensus annotation across **SingleR** (one or two references), **scType** (organ-level tissue context), **Azimuth**, and **ACT** (optional). Produces a per-cluster comparison table and consensus vote, plus an auto-generated `RenameIdents` scaffold for review.
 
 ### Rmd 05 — Final Annotation & Differential Abundance
-Applies the user's reviewed cell type labels, annotated UMAPs, marker dot plots, proportion tables, and **differential abundance testing** (propeller, implemented via limma).
+Applies the user's reviewed cell type labels, annotated UMAPs, marker dot plots, proportion tables, and **differential abundance testing** (propeller, implemented via limma) for each requested comparison.
 
 ### Rmd 06 — Differential Gene Expression *(optional)*
-Pseudobulk **DESeq2** per cell type (recommended for ≥2 replicates/condition) or Wilcoxon `FindMarkers`. Includes targeted gene-list dot plots for curated pathways.
+Pseudobulk **DESeq2** per cell type and requested comparison (recommended for ≥2 replicates/condition; optional sample covariates; only the two groups of a comparison enter each model) or Wilcoxon `FindMarkers`. Includes targeted gene-list dot plots for curated pathways.
 
 ### Rmd 07 — Gene Set Enrichment Analysis *(optional)*
 **GSEA** (clusterProfiler / fgsea) on DEG results, ranked by DESeq2 Wald statistic. **MSigDB collections are chosen per project based on biological context** (Hallmark, canonical pathways, GO:BP, immunologic signatures, cell-type signatures, oncogenic, TF targets).
@@ -73,8 +73,8 @@ A self-contained Bootstrap page summarising study design, QC, integration, and a
 |------|-------------|
 | `{date}_{project}_01_dataImport.Rmd` … `_08_LR_LIANA.Rmd` | One R Markdown per analysis stage |
 | `run_01_dataImport.sh` … `run_08_LR_LIANA.sh` | Matching SLURM submission scripts |
-| `qc_rds/` | Per-sample QC-filtered Seurat objects |
-| `results/{date}_{project}/` | Rendered HTML reports, RDS objects, xlsx tables, figures |
+| `qc_rds/` | Per-sample Seurat objects with all cells and QC flags |
+| `results/{YYYY-MM-DD}_{project}/` | Rendered HTML reports, RDS objects, xlsx tables, figures, `QC_adaptive_thresholds.csv`, `QC_removed_cells.csv`, `*_sessionInfo.txt`, `RUN_INFO.txt` |
 | `{project}_summary_report.html` | Standalone summary with links to all outputs |
 
 ---
@@ -84,8 +84,9 @@ A self-contained Bootstrap page summarising study design, QC, integration, and a
 ```bash
 # (add `-p <partition>` to each command if QUEUE_ON_CLI=yes)
 sbatch run_01_dataImport.sh
+# QC gate: review QC_adaptive_thresholds.csv, decide what to remove, set APPLY_QC_FLAGS / REMOVE_DOUBLETS in Rmd 02
 sbatch run_02_qc.sh                 # review QC plots, verify cell counts
-sbatch run_03_integration.sh        # then submit ACT input to thecellvision.org
+sbatch run_03_integration.sh        # optional: upload the ACT input to thecellvision.org yourself
 sbatch run_04_celltypeAssignment.sh # review annotation_consensus_per_cluster.xlsx
 # fill in consensus cell type labels, then:
 sbatch run_05_finalAnnotation.sh
@@ -114,7 +115,10 @@ These are hard-won lessons baked into the skill so you don't rediscover them:
 - **Seurat v5 API**: `slot=`→`layer=`; `CellCycleScoring`, `as.SingleCellExperiment()`, and `DietSeurat()` call defunct internals — manual equivalents used.
 - **Harmony ≥ 1.0**: use `RunHarmony()` directly, not `IntegrateLayers(HarmonyIntegration)`.
 - **Azimuth corrupts gene names** (mouse→human, in place) — downstream gene-expression code loads the pre-Azimuth object.
-- **propeller**: `speckle` is not installed — a manual limma reimplementation (arcsine-sqrt + moderated t-test) is used; run per sorted cell population.
+- **propeller**: `speckle` is not installed — a manual limma reimplementation (arcsine-sqrt + moderated t-test) is used, once per comparison and per sorted cell population. It differs from `speckle::propeller()` defaults (logit transform, `trend = FALSE`).
+- **Pseudobulk sums** are computed directly from the counts: `AggregateExpression` renames sample IDs, which silently loses samples in the metadata join.
+- **`results(alpha = ...)`** is set to the significance cutoff; the default (0.1) tunes DESeq2's independent filtering to the wrong value.
+- **FindAllMarkers checkpoint** carries a fingerprint of the cluster assignment and settings, so a new resolution cannot reuse stale markers.
 - **msigdbr 26.x**: uses `collection=`/`subcollection=` (not the deprecated `category=`); for mouse, ortholog-maps from the human DB (`db_species = "HS"`).
 - **LIANA v0.1.14** needs a Seurat v3-style assay — the v5 object is rebuilt before running.
 
@@ -122,7 +126,14 @@ These are hard-won lessons baked into the skill so you don't rediscover them:
 
 ## Known limitations
 
+- Sample exclusion is not supported yet; the QC gate can only remove cells.
 - Azimuth `pbmcref` (human PBMC) annotates immune clusters well but cannot label epithelial/stromal cells — rely on scType + markers for those.
 - Consensus annotation labels are provisional; manual validation against canonical markers is required before publication.
 - The mouse-native MSigDB (`db_species = "MM"`) is not bundled in the current image — GSEA uses human→mouse ortholog mapping.
 - Word/PowerPoint deliverables are produced via pandoc (`officer` and `python-pptx` are not in the image).
+
+---
+
+## Tested versions
+
+The R code blocks for the QC flags and gate, the approved removal, the FindAllMarkers checkpoint, propeller and pseudobulk DESeq2 were run on synthetic data in the single-cell image (Seurat 5.2.1, DESeq2 1.52.0, scDblFinder 1.26.7, limma 3.68.5). They have not yet been run on a real project, and the other stages were not re-tested in that revision.
