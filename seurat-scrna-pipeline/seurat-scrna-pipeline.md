@@ -187,11 +187,11 @@ Store as `{SINGLER_REF1}`, `{SINGLER_REF2}` (or NULL), `{SCTYPE_TISSUE}`, `{AZIM
 
 **Differential abundance (propeller) is always run** in Rmd 05 — no need to ask. It needs ≥2 biological replicates per condition; warn if not met.
 
-Ask: "Which DEG comparisons?" (each as test vs reference, e.g. `Treated vs Control`; with 3+ conditions list every pair wanted) and "Which method: pseudobulk DESeq2 or Wilcoxon FindMarkers?"
-Recommend pseudobulk DESeq2 when ≥2 biological replicates per condition. Wilcoxon `FindMarkers` treats cells as independent replicates, so its p-values are not valid for comparing conditions; present those results as exploratory and rank by effect size. Store the pairs as `{DEG_COMPARISONS}` (a list of `c(test, ref)`); the differential-abundance step uses the same pairs.
+Ask: "Which DEG comparisons?" (each as test vs reference, e.g. `Treated vs Control`; with 3+ conditions list every pair wanted) and "Which method: pseudobulk or Wilcoxon FindMarkers?"
+Recommend pseudobulk when ≥2 biological replicates per condition. The pseudobulk engine is chosen per cell type from the samples that remain: DESeq2 when both groups have 3 or more, otherwise edgeR with DESeq2 run alongside (Step 16). Say this to the user when a group has fewer than 3 samples. Wilcoxon `FindMarkers` treats cells as independent replicates, so its p-values are not valid for comparing conditions; present those results as exploratory and rank by effect size. Store the pairs as `{DEG_COMPARISONS}` (a list of `c(test, ref)`); the differential-abundance step uses the same pairs.
 
 Ask which optional downstream modules to generate (multi-select):
-1. **GSEA** (clusterProfiler / fgsea / msigdbr) on DEG results — ranked by Wald statistic. Ask which cell type(s) to rank, **and which MSigDB collections to test** — this depends on the biology and should be chosen per project. Offer (multi-select), with guidance:
+1. **GSEA** (clusterProfiler / fgsea / msigdbr) on DEG results — ranked by the test statistic. Ask which cell type(s) to rank, **and which MSigDB collections to test** — this depends on the biology and should be chosen per project. Offer (multi-select), with guidance:
    - **H** — Hallmark, 50 broad programs. Good default baseline for any study.
    - **C2:CP** — canonical pathways (Reactome, KEGG, WikiPathways, PID, BioCarta). Best for signalling / metabolic / pathway-level questions.
    - **C5 GO:BP** — Gene Ontology Biological Process. Broad functional coverage.
@@ -544,9 +544,10 @@ SLURM resources: 64G, 8 CPUs, 2h — no heavy computation, just loading and plot
 
 Write `{TODAY_YYMMDD}_{WD_NAME}_06_DEG.Rmd`. Load `seurat.annotated.rds`, set `DefaultAssay = "RNA"`, `JoinLayers(assay = "RNA")` first.
 
-**Pseudobulk DESeq2 — the recipe that works.** Define `PADJ_SIG <- 0.05` once, then loop over each cell type and each `c(test, ref)` pair in `{DEG_COMPARISONS}`; `sub` is the Seurat object of one cell type (after `JoinLayers`), `covars` is `{COVARS}`:
+**Pseudobulk DE — the recipe that works.** Define `PADJ_SIG` and `LFC_SIG` once (first lines of the block), then loop over each cell type and each `c(test, ref)` pair in `{DEG_COMPARISONS}`; `sub` is the Seurat object of one cell type (after `JoinLayers`), `covars` is `{COVARS}`:
 ```r
-pseudobulk_deseq2 <- function(sub, test, ref, covars = character(0), min_cells = 10) {
+PADJ_SIG <- 0.05; LFC_SIG <- 0.25
+pseudobulk_deg <- function(sub, test, ref, covars = character(0), min_cells = 10) {
   sid <- as.character(sub$orig.ident)
   # sum raw counts per sample; the columns keep the exact sample IDs
   cnt  <- GetAssayData(sub, assay = "RNA", layer = "counts")
@@ -568,21 +569,44 @@ pseudobulk_deseq2 <- function(sub, test, ref, covars = character(0), min_cells =
     message("Design not estimable for this cell type (confounded covariate or too few samples) — skipped")
     return(NULL)
   }
-  dds <- DESeqDataSetFromMatrix(round(bulk), meta, design)
-  dds <- dds[rowSums(counts(dds) >= 5) >= 2, ]
-  dds <- DESeq(dds, quiet = TRUE)
-  res <- results(dds, contrast = c("Condition", test, ref), alpha = PADJ_SIG)   # alpha = the cutoff used below
-  data.frame(gene = rownames(res), as.data.frame(res)[, c("log2FoldChange", "stat", "pvalue", "padj")], row.names = NULL)
+  bulk <- round(bulk)
+  deseq <- function(counts) {
+    dds <- DESeq(DESeqDataSetFromMatrix(counts, meta, design), quiet = TRUE)
+    results(dds, contrast = c("Condition", test, ref), alpha = PADJ_SIG)       # alpha = the cutoff used below
+  }
+  if (min(table(meta$Condition)) >= 3) {                                       # 3+ samples in both groups: DESeq2
+    res <- deseq(bulk[rowSums(bulk >= 5) >= 2, ])
+    return(data.frame(gene = rownames(res), as.data.frame(res)[, c("log2FoldChange", "stat", "pvalue", "padj")],
+                      method = "DESeq2", row.names = NULL))
+  }
+  # fewer than 3 samples in a group: edgeR quasi-likelihood is primary, DESeq2 runs alongside on the same genes
+  y <- edgeR::DGEList(counts = bulk, group = meta$Condition)
+  y <- y[edgeR::filterByExpr(y, group = meta$Condition), , keep.lib.sizes = FALSE]
+  y <- edgeR::normLibSizes(y)
+  fit <- edgeR::glmQLFit(y, mm, robust = TRUE)                                 # estimates the dispersion itself
+  qlf <- edgeR::glmQLFTest(fit, coef = paste0("Condition", test))
+  tab <- edgeR::topTags(qlf, n = Inf, sort.by = "none")$table
+  alt <- deseq(bulk[rownames(tab), ])
+  called <- function(p, lfc) !is.na(p) & p < PADJ_SIG & abs(lfc) > LFC_SIG
+  e <- called(tab$FDR, tab$logFC); d <- called(alt$padj, alt$log2FoldChange)
+  data.frame(gene = rownames(tab), log2FoldChange = tab$logFC, stat = sign(tab$logFC) * sqrt(tab$F),
+             pvalue = tab$PValue, padj = tab$FDR, logCPM = tab$logCPM,
+             log2FoldChange_DESeq2 = alt$log2FoldChange, padj_DESeq2 = alt$padj,
+             called_by = ifelse(e & d, "both", ifelse(e, "edgeR only", ifelse(d, "DESeq2 only", "neither"))),
+             method = "edgeR", row.names = NULL)
 }
 ```
 - **Why not `AggregateExpression`:** it renames the columns (`_` becomes `-`, and a name that starts with a digit gets a `g` prefix), and a `gsub` back corrupts IDs that really contain a hyphen, so the metadata join silently loses samples. Summing the counts directly keeps the IDs exact.
-- **Only the two groups of the comparison enter each model.** With 3+ conditions a single `factor(levels = c(ref, test))` would turn the other samples into `NA` and DESeq2 would stop.
+- **Only the two groups of the comparison enter each model.** With 3+ conditions a single `factor(levels = c(ref, test))` would turn the other samples into `NA` and the model would stop.
 - `round(bulk)` — `countData` must be integers. If `{CELLBENDER}` is yes, these are CellBender-corrected counts, not raw (state this in any methods text); if no, they are not ambient-RNA-corrected (say that instead).
 - Require **≥10 cells per sample** for that cell type; skip the cell type if fewer than 4 samples (or <2 per group) survive.
 - `results(..., alpha = PADJ_SIG)` — without `alpha`, DESeq2 tunes its independent filtering to 0.1, not to the 0.05 cutoff used for the calls.
+- **Fewer than 3 samples in a group:** edgeR is the primary result because it usually calls fewer genes than DESeq2 with so few replicates (not for every gene or cell type). That is a preference for fewer calls, not a demonstrated gain in accuracy. In these tables `log2FoldChange`, `stat`, `pvalue` and `padj` are edgeR's (`padj` = its FDR; `stat` = signed square root of the QL F statistic), DESeq2's values sit beside them, and `called_by` shows which method calls each gene. Report edgeR's genes; treat `DESeq2 only` genes as candidates.
+- Do not shrink the fold changes. For a plot or top-gene list, label significant genes only and consider a `logCPM` floor (e.g. > 3) so low-expressed genes are not labelled.
+- The engine can differ between cell types in one project (a sample with <10 cells is dropped). Keep the `method` column and tell the user which cell types used which.
 - Covariates are optional (`{COVARS}`); with none, the model is `~ Condition`. If the design is not estimable the cell type is skipped with a message — tell the user which ones, and do not drop a covariate without asking.
-6. Write one CSV per cell type and comparison: `DEG/{CellPop}__{celltype}__{test}_vs_{ref}_DESeq2.csv` (keep `gene`, `log2FoldChange`, `stat`, `pvalue`, `padj`). The `stat` (Wald statistic) column is needed for GSEA ranking.
-7. Significance: `padj < 0.05 & abs(log2FoldChange) > 0.25`. Write a `DEG_summary.xlsx` (n_up / n_down per cell type and comparison).
+6. Write one CSV per cell type and comparison: `DEG/{CellPop}__{celltype}__{test}_vs_{ref}_{method}.csv` (`{method}` = `edgeR` or `DESeq2`; keep every column the function returns). The `stat` column is needed for GSEA ranking.
+7. Significance: `padj < 0.05 & abs(log2FoldChange) > 0.25`. Write a `DEG_summary.xlsx` (per cell type and comparison: `method`, samples per group, n_up / n_down; for edgeR cell types also the `called_by` counts). Record the edgeR and DESeq2 versions through `sessionInfo()`: edgeR results can change between versions.
 
 **Wilcoxon alternative** (if <2 replicates): `FindMarkers(test.use = "wilcox")` per cell type, `DefaultAssay = "RNA"`, `JoinLayers` first. It treats cells as independent replicates, so the p-values are overstated for a condition comparison: label the output exploratory, rank by effect size, and say so in the report.
 
@@ -594,7 +618,7 @@ pseudobulk_deseq2 <- function(sub, test, ref, covars = character(0), min_cells =
 
 Write `{TODAY_YYMMDD}_{WD_NAME}_07_<celltype>_GSEA.Rmd`. Requires `msigdbr`, `clusterProfiler`, `enrichplot`, which are in the image (Step 8).
 
-1. Load the cell type's DEG CSV. **Rank by Wald statistic (`stat`)**, not log2FC — it captures effect size and significance together:
+1. Load the cell type's DEG CSV. **Rank by the test statistic (`stat`)**, not log2FC — it captures effect size and significance together:
    ```r
    ranked <- deg %>% filter(!is.na(stat), !is.na(gene)) %>%
      distinct(gene, .keep_all = TRUE) %>% arrange(desc(stat))
@@ -809,19 +833,20 @@ After each job, check its log for errors before calling it successful. When all 
 - The function returns the columns `celltype, prop_ref, prop_test, prop_ratio, t_stat, P.Value, FDR` itself — use `log2(prop_ratio)` (test/ref) for volcano x-axes.
 - One call compares two groups: run it once per `c(test, ref)` pair; with 3+ groups it never silently tests only one.
 
-### Pseudobulk DESeq2
+### Pseudobulk DE (DESeq2 / edgeR)
 - Sum the counts per sample with the matrix product in Step 16, not `AggregateExpression` (it renames sample IDs).
 - `round()` the aggregated matrix before DESeq2 (integer requirement). State in the methods whether the counts are CellBender-corrected (`{CELLBENDER}` yes) or not ambient-corrected (no).
 - Only the two groups of each comparison enter each model; pass `alpha = PADJ_SIG` to `results()`.
 - Require ≥10 cells/sample for a cell type; skip the cell type if <4 samples (or <2/group) survive.
-- Keep the `stat` (Wald) column in output CSVs — it is the correct GSEA ranking metric.
+- DESeq2 when both groups have ≥3 samples; otherwise edgeR (`glmQLFit(robust = TRUE)`, no separate `estimateDisp`) with DESeq2 alongside.
+- Keep the `stat` column in output CSVs — it is the correct GSEA ranking metric.
 
 ### GSEA (clusterProfiler / fgsea)
 - `msigdbr` (26.1.0 when last checked), `clusterProfiler`, `enrichplot` are in the image (verified). `msigdbr` downloads the gene sets at runtime into `~/.cache/R/msigdbr`, so the first GSEA render needs internet on the compute node. Packages are added by rebuilding the image, never by a runtime `install.packages()`.
 - **The collection(s) to test are a per-project choice driven by biology** — always ask (Step 8), never hardcode Hallmark/C7/GO:BP.
 - **msigdbr 26.x API:** use `collection=` / `subcollection=` — `category=` / `subcategory=` are deprecated and will error. Columns are `gs_name` / `gene_symbol` / `gs_collection`.
 - **Mouse:** use `db_species = "HS", species = "Mus musculus"` — the mouse-native DB (`db_species = "MM"`) is NOT installed; msigdbr ortholog-maps human → mouse symbols automatically.
-- Rank genes by DESeq2 Wald statistic (`stat`), not log2FC.
+- Rank genes by the `stat` column (DESeq2 Wald, or the edgeR signed root F), not log2FC.
 - Do not set `nPerm` — `GSEA()` uses `method = "multilevel"` (fgsea) by default, which ignores it and is more accurate than the obsolete fixed-permutation `nPerm=1000` approach.
 - `gseaplot2` needs `fig.width >= 14` or the p-value table is cropped.
 
