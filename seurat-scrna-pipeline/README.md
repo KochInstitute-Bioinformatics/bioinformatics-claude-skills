@@ -30,7 +30,7 @@ Then invoke it in Claude Code:
 | Starting data | Per-sample Seurat RDS, CellRanger output, or a merged/integrated RDS |
 | Internet access | Required from compute node for scType, Azimuth references, and msigdbr |
 
-The container bundles Seurat v5, Harmony, scDblFinder, SingleR, scType, DESeq2, edgeR, clusterProfiler, enrichplot, msigdbr (26.x), LIANA, limma, and pandoc.
+The container bundles Seurat v5, Harmony, scDblFinder, SingleR, scType, edgeR, DESeq2, clusterProfiler, enrichplot, msigdbr (26.x), LIANA, limma, and pandoc.
 
 ---
 
@@ -54,7 +54,7 @@ Consensus annotation across **SingleR** (one or two references), **scType** (org
 Applies the user's reviewed cell type labels, annotated UMAPs, marker dot plots, proportion tables, and **differential abundance testing** (propeller, implemented via limma) for each requested comparison.
 
 ### Rmd 06 — Differential Gene Expression *(optional)*
-Pseudobulk DE per cell type and requested comparison (recommended for ≥2 replicates/condition; optional sample covariates; only the two groups of a comparison enter each model) or Wilcoxon `FindMarkers`. **DESeq2** is used when both groups have 3 or more samples. With fewer, **edgeR** (quasi-likelihood) is primary and DESeq2 runs alongside, with a `called_by` column. Includes targeted gene-list dot plots for curated pathways.
+Pseudobulk **edgeR** (quasi-likelihood) per cell type and requested comparison (recommended for ≥2 replicates/condition; optional sample covariates; only the two groups of a comparison enter each model) or Wilcoxon `FindMarkers`. Includes targeted gene-list dot plots for curated pathways.
 
 ### Rmd 07 — Gene Set Enrichment Analysis *(optional)*
 **GSEA** (clusterProfiler / fgsea) on DEG results, ranked by the test statistic of the DE method (`stat`). **MSigDB collections are chosen per project based on biological context** (Hallmark, canonical pathways, GO:BP, immunologic signatures, cell-type signatures, oncogenic, TF targets).
@@ -120,8 +120,7 @@ These are hard-won lessons baked into the skill so you don't rediscover them:
 - **Azimuth corrupts gene names** (mouse→human, in place) — downstream gene-expression code loads the pre-Azimuth object.
 - **propeller**: `speckle` is not installed — a manual limma reimplementation (arcsine-sqrt + moderated t-test) is used, once per comparison and per sorted cell population. It differs from `speckle::propeller()` defaults (logit transform, `trend = FALSE`).
 - **Pseudobulk sums** are computed directly from the counts: `AggregateExpression` renames sample IDs, which silently loses samples in the metadata join.
-- **`results(alpha = ...)`** is set to the significance cutoff; the default (0.1) tunes DESeq2's independent filtering to the wrong value.
-- **Few replicates:** preferring edgeR below 3 samples per group is a choice for fewer calls; it is not shown to be more accurate.
+- **Few replicates:** with 2 samples per group, pseudobulk results are fragile and real genes may be missed.
 - **FindAllMarkers checkpoint** carries a fingerprint of the cluster assignment and settings, so a new resolution cannot reuse stale markers.
 - **msigdbr 26.x**: uses `collection=`/`subcollection=` (not the deprecated `category=`); for mouse, ortholog-maps from the human DB (`db_species = "HS"`).
 - **LIANA v0.1.14** needs a Seurat v3-style assay — the v5 object is rebuilt before running.
@@ -143,4 +142,4 @@ These are hard-won lessons baked into the skill so you don't rediscover them:
 
 ## Tested versions
 
-The R code blocks for the QC thresholds and plots, hemoglobin/ribosomal metrics, the approved removal, the clustering and UMAP steps, the before/after Harmony UMAP, the known-marker dot plot, the FindAllMarkers checkpoint, propeller, pseudobulk DESeq2 and the seeded `scDblFinder` and `GSEA` calls were run on synthetic data in the single-cell image (Seurat 5.2.1, DESeq2 1.52.0, scDblFinder 1.26.7, limma 3.68.5). They have not yet been run on a real project, and the other stages were not re-tested in that revision. The pseudobulk DE block with the edgeR path was later tested on synthetic data and on one real dataset with 2 samples per group (edgeR 4.10.3, DESeq2 1.52.0); the full Rmd 06 was not rendered.
+The R code blocks for the QC thresholds and plots, hemoglobin/ribosomal metrics, the approved removal, the clustering and UMAP steps, the before/after Harmony UMAP, the known-marker dot plot, the FindAllMarkers checkpoint, propeller, pseudobulk DE and the seeded `scDblFinder` and `GSEA` calls were run on synthetic data in the single-cell image (Seurat 5.2.1, scDblFinder 1.26.7, limma 3.68.5). They have not yet been run on a real project, and the other stages were not re-tested in that revision. The edgeR pseudobulk block was later tested on synthetic data and on one real dataset with 2 samples per group (edgeR 4.10.3); the full Rmd 06 was not rendered.
