@@ -121,6 +121,7 @@ These are hard-won lessons baked into the skill so you don't rediscover them:
 - **propeller**: `speckle` is not installed — a manual limma reimplementation (arcsine-sqrt + moderated t-test) is used, once per comparison and per sorted cell population. It differs from `speckle::propeller()` defaults (logit transform, `trend = FALSE`).
 - **Pseudobulk sums** are computed directly from the counts: `AggregateExpression` renames sample IDs, which silently loses samples in the metadata join.
 - **Few replicates:** with 2 samples per group, pseudobulk results are fragile and real genes may be missed.
+- **SCT+PCA checkpoint** carries a fingerprint of the raw counts, sample assignment and settings, and keeps the current cell labels when loaded. A checkpoint written by an earlier version is recomputed once.
 - **FindAllMarkers checkpoint** carries a fingerprint of the cluster assignment and settings, so a new resolution cannot reuse stale markers.
 - **msigdbr 26.x**: uses `collection=`/`subcollection=` (not the deprecated `category=`); for mouse, ortholog-maps from the human DB (`db_species = "HS"`).
 - **LIANA v0.1.14** needs a Seurat v3-style assay — the v5 object is rebuilt before running.
@@ -142,4 +143,4 @@ These are hard-won lessons baked into the skill so you don't rediscover them:
 
 ## Tested versions
 
-The R code blocks for the QC thresholds and plots, hemoglobin/ribosomal metrics, the approved removal, the clustering and UMAP steps, the before/after Harmony UMAP, the known-marker dot plot, the FindAllMarkers checkpoint, propeller, pseudobulk DE and the seeded `scDblFinder` and `GSEA` calls were run on synthetic data in the single-cell image (Seurat 5.2.1, scDblFinder 1.26.7, limma 3.68.5). They have not yet been run on a real project, and the other stages were not re-tested in that revision. The edgeR pseudobulk block was later tested on synthetic data and on one real dataset with 2 samples per group (edgeR 4.10.3); the full Rmd 06 was not rendered.
+The R code blocks for the QC thresholds and plots, hemoglobin/ribosomal metrics, the approved removal, the clustering and UMAP steps, the before/after Harmony UMAP, the known-marker dot plot, the SCT+PCA and FindAllMarkers checkpoints, propeller, pseudobulk DE and the seeded `scDblFinder` and `GSEA` calls were run on synthetic data in the single-cell image (Seurat 5.2.1, scDblFinder 1.26.7, limma 3.68.5). They have not yet been run on a real project, and the other stages were not re-tested in that revision. The edgeR pseudobulk block was later tested on synthetic data and on one real dataset with 2 samples per group (edgeR 4.10.3); the full Rmd 06 was not rendered.

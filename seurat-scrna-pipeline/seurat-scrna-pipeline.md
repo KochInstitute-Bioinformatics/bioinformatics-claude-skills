@@ -339,27 +339,35 @@ Write `{TODAY_YYMMDD}_{WD_NAME}_03_integration.Rmd`:
 
 Key sections:
 1. Load `seurat.filtered.rds`.
-2. **SCT+PCA checkpoint** — saves the expensive SCTransform+PCA so re-runs (e.g. to change resolution) skip straight to Harmony. Auto-invalidates if cell count changed (i.e. user re-ran Rmd 02 with different filters):
+2. **SCT+PCA checkpoint** — saves the expensive SCTransform+PCA so re-runs (e.g. to change resolution) skip straight to Harmony. The checkpoint stores a fingerprint of the raw counts (with their gene and cell names), each cell's sample and the settings, and is recomputed when any of them changes. Cell metadata is taken from the current object, so labels edited since the checkpoint are kept. An older checkpoint without a fingerprint is recomputed once:
    ```r
    CHECKPOINT <- file.path(OUT, "checkpoint_sct_pca.rds")
-   filtered_n <- ncol(seurat.filtered)
+   sp <- list(method = "glmGamPoi", npcs = 50)
+   sct_key <- rlang::hash(list(
+     lapply(Layers(seurat.filtered[["RNA"]], search = "counts"),
+            function(l) LayerData(seurat.filtered, assay = "RNA", layer = l)),
+     setNames(as.character(seurat.filtered$orig.ident), colnames(seurat.filtered)),
+     sp))
+   chk <- NULL
    if (file.exists(CHECKPOINT)) {
      chk <- readRDS(CHECKPOINT)
-     if (ncol(chk) == filtered_n) {
-       seurat.filtered <- chk
-     } else {
-       cat("Stale checkpoint — recomputing\n"); file.remove(CHECKPOINT)
+     if (!identical(chk@misc$sct_key, sct_key)) {
+       cat("Stale SCT checkpoint (counts, cells, samples or settings changed) — recomputing\n")
+       chk <- NULL
      }
-     rm(chk)
    }
-   if (!file.exists(CHECKPOINT)) {
+   if (is.null(chk)) {
      DefaultAssay(seurat.filtered) <- "RNA"
      seurat.filtered[["SCT"]] <- NULL
      seurat.filtered[["RNA"]] <- split(seurat.filtered[["RNA"]], f = seurat.filtered$orig.ident)
-     seurat.filtered <- SCTransform(seurat.filtered, method = "glmGamPoi", verbose = FALSE)
-     seurat.filtered <- RunPCA(seurat.filtered, npcs = 50, verbose = FALSE)
+     seurat.filtered <- SCTransform(seurat.filtered, method = sp$method, verbose = FALSE)
+     seurat.filtered <- RunPCA(seurat.filtered, npcs = sp$npcs, verbose = FALSE)
+     seurat.filtered@misc$sct_key <- sct_key
      saveRDS(seurat.filtered, CHECKPOINT)
+   } else {
+     seurat.filtered <- AddMetaData(chk, seurat.filtered@meta.data)   # keep labels edited since the checkpoint
    }
+   rm(chk)
    ```
 3. **Harmony integration** using `RunHarmony` directly (do NOT use `IntegrateLayers(HarmonyIntegration)` — it calls `harmony::HarmonyMatrix` which is not exported in harmony >= 1.0):
    ```r
@@ -803,7 +811,7 @@ After each job, check its log for errors before calling it successful. When all 
 
 ### Checkpoints
 - Add two checkpoints in the integration Rmd:
-  1. After SCTransform + RunPCA (most expensive step: ~30–60 min on 50k cells). Auto-invalidate by comparing cell count.
+  1. After SCTransform + RunPCA (most expensive step: ~30–60 min on 50k cells). It carries a fingerprint of the raw counts, each cell's sample and the settings (Step 13 item 2); comparing only the cell count is not enough, because a different filter can keep the same number of cells.
   2. After FindAllMarkers (can take 30–90 min). This allows tweaking ACT format or gene count thresholds without re-running the marker test. It is valid only for the clusters and test settings it was computed from, so it carries a fingerprint of both and is recomputed when they change (Step 13 item 6). Comparing only the set of cluster names is not enough: a new resolution or new filters can give the same names with different cells.
 - Document in each checkpoint how to force a re-run (delete the `.rds` file).
 
