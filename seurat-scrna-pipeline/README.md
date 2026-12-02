@@ -39,16 +39,16 @@ The container bundles Seurat v5, Harmony, scDblFinder, SingleR, scType, DESeq2, 
 The skill is a guided wizard that detects your input data, collects analysis settings, and writes one R Markdown report per processing stage plus a matching SLURM script for each. Stages:
 
 ### Rmd 01 — Data Import & QC
-Per-sample processing: Ensembl→symbol gene name conversion (if needed), QC metrics, adaptive MAD-based per-sample thresholds (with a mito floor for CellBender data), and scDblFinder doublet scoring. Cells that fail the thresholds are **flagged, not removed**. Saves one RDS per sample with all cells and the flags, plus a per-sample QC table. The skill then stops at a **QC gate**: it shows the table, flags samples that stand out, says what removing flagged cells and doublets would change, and asks before anything is removed.
+Per-sample processing: Ensembl→symbol gene name conversion (if needed), QC metrics (mitochondrial, plus hemoglobin and ribosomal fractions for information), adaptive MAD-based per-sample thresholds (a mito floor for CellBender data and a mito ceiling so a degraded sample cannot pass), QC plots before any removal, and scDblFinder doublet scoring. Cells that fail the thresholds are **flagged, not removed**. Saves one RDS per sample with all cells and the flags, plus a per-sample QC table. The skill then stops at a **QC gate**: it shows the table, flags samples that stand out, says what removing flagged cells and doublets would change, and asks before anything is removed.
 
 ### Rmd 02 — Merge & QC Review
 Merges all samples, manual cell-cycle scoring, rough clustering **for QC inspection only** (no integration), and removes only the cells you approved at the QC gate (flagged cells and/or doublets — never whole clusters), listing them in `QC_removed_cells.csv`. Saves the filtered object.
 
 ### Rmd 03 — Integration
-SCTransform on split layers → PCA → **Harmony** integration → clustering → UMAP → FindAllMarkers. Generates the **ACT** cluster input file for the CellVision online annotation tool only if you choose to use that external service. Includes checkpoints for the expensive SCT+PCA and FindAllMarkers steps; the markers checkpoint is recomputed when the clusters or test settings change.
+SCTransform on split layers → PCA → **Harmony** integration → clustering and UMAP on the first 30 dimensions → UMAP before and after Harmony → known-marker dot plot → FindAllMarkers. Generates the **ACT** cluster input file for the CellVision online annotation tool only if you choose to use that external service. Includes checkpoints for the expensive SCT+PCA and FindAllMarkers steps; the markers checkpoint is recomputed when the clusters or test settings change.
 
 ### Rmd 04 — Cell Type Assignment
-Consensus annotation across **SingleR** (one or two references), **scType** (organ-level tissue context), **Azimuth**, and **ACT** (optional). Produces a per-cluster comparison table and consensus vote, plus an auto-generated `RenameIdents` scaffold for review.
+Consensus annotation across **SingleR** (one or two references), **scType** (organ-level tissue context), **Azimuth**, and **ACT** (optional). Produces a per-cluster comparison table and consensus vote (clusters under 20 cells flagged), plus an auto-generated `RenameIdents` scaffold for review.
 
 ### Rmd 05 — Final Annotation & Differential Abundance
 Applies the user's reviewed cell type labels, annotated UMAPs, marker dot plots, proportion tables, and **differential abundance testing** (propeller, implemented via limma) for each requested comparison.
@@ -114,6 +114,9 @@ These are hard-won lessons baked into the skill so you don't rediscover them:
 - **Ensembl IDs as gene names** silently break `percent.mt`, SingleR, scType, ACT, and Azimuth — converted up front.
 - **Seurat v5 API**: `slot=`→`layer=`; `CellCycleScoring`, `as.SingleCellExperiment()`, and `DietSeurat()` call defunct internals — manual equivalents used.
 - **Harmony ≥ 1.0**: use `RunHarmony()` directly, not `IntegrateLayers(HarmonyIntegration)`.
+- **`dims` is always passed** to `FindNeighbors` and `RunUMAP` (defaults: 10 dimensions and none).
+- **Seeds**: `scDblFinder`, `RunHarmony`, `RunUMAP` and `GSEA` are seeded.
+- **CellBender** is detected or asked about; the methods wording and the QC gate depend on the answer.
 - **Azimuth corrupts gene names** (mouse→human, in place) — downstream gene-expression code loads the pre-Azimuth object.
 - **propeller**: `speckle` is not installed — a manual limma reimplementation (arcsine-sqrt + moderated t-test) is used, once per comparison and per sorted cell population. It differs from `speckle::propeller()` defaults (logit transform, `trend = FALSE`).
 - **Pseudobulk sums** are computed directly from the counts: `AggregateExpression` renames sample IDs, which silently loses samples in the metadata join.
@@ -127,6 +130,9 @@ These are hard-won lessons baked into the skill so you don't rediscover them:
 ## Known limitations
 
 - Sample exclusion is not supported yet; the QC gate can only remove cells.
+- GSVA and population subclustering appear in the module menu but are not generated yet.
+- Ambient RNA correction (SoupX) is only suggested at the QC gate; there is no step for it.
+- `msigdbr` downloads the gene sets at runtime, so the first GSEA render needs internet on the compute node.
 - Azimuth `pbmcref` (human PBMC) annotates immune clusters well but cannot label epithelial/stromal cells — rely on scType + markers for those.
 - Consensus annotation labels are provisional; manual validation against canonical markers is required before publication.
 - The mouse-native MSigDB (`db_species = "MM"`) is not bundled in the current image — GSEA uses human→mouse ortholog mapping.
@@ -136,4 +142,4 @@ These are hard-won lessons baked into the skill so you don't rediscover them:
 
 ## Tested versions
 
-The R code blocks for the QC flags and gate, the approved removal, the FindAllMarkers checkpoint, propeller and pseudobulk DESeq2 were run on synthetic data in the single-cell image (Seurat 5.2.1, DESeq2 1.52.0, scDblFinder 1.26.7, limma 3.68.5). They have not yet been run on a real project, and the other stages were not re-tested in that revision.
+The R code blocks for the QC thresholds and plots, hemoglobin/ribosomal metrics, the approved removal, the clustering and UMAP steps, the before/after Harmony UMAP, the known-marker dot plot, the FindAllMarkers checkpoint, propeller, pseudobulk DESeq2 and the seeded `scDblFinder` and `GSEA` calls were run on synthetic data in the single-cell image (Seurat 5.2.1, DESeq2 1.52.0, scDblFinder 1.26.7, limma 3.68.5). They have not yet been run on a real project, and the other stages were not re-tested in that revision.
