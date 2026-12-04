@@ -146,8 +146,11 @@ Ask: "What organism?"
 Store as `{MT_PATTERN}`, `{HB_PATTERN}`, `{RIBO_PATTERN}` and `{ORGANISM}`.
 
 **QC thresholds — ask:**
-1. "How many MADs for the gene-count limits (`nFeature_RNA`)? Default 3; the lower limit is never below 200 genes." Store `{NMADS_FEAT}`.
-2. "Mitochondrial ceiling? Default 20%; raise it for mito-rich tissue such as heart, liver or brown fat." Store `{MT_CEILING}`.
+The defaults follow the ToolUniverse single-cell QC guidance (`references/scrna_qc.md`): MAD-based, distribution-aware limits, not fixed cut-offs. MAD means the **raw** median absolute deviation (R's `mad(x, constant = 1)`, no 1.4826 factor).
+1. "How many MADs for the gene and UMI limits? Default 5, on log1p(`nFeature_RNA`) and log1p(`nCount_RNA`), both tails; genes are never below 200." Store `{NMADS_COUNTS}` (and `{MIN_GENES}`, default 200).
+2. "How many MADs for mitochondrial reads? Default 3, upper tail only." Store `{NMADS_MT}`.
+3. "Mitochondrial ceiling? Default 20%; raise it for mito-rich tissue such as heart, liver or brown fat." Store `{MT_CEILING}`.
+Doublets are always called with scDblFinder, per sample (no choice to ask).
 
 ---
 
@@ -245,24 +248,30 @@ Key sections:
    obj[["percent.hb"]]   <- PercentageFeatureSet(obj, pattern = "{HB_PATTERN}")
    obj[["percent.ribo"]] <- PercentageFeatureSet(obj, pattern = "{RIBO_PATTERN}")
    ```
-3. **MAD-based per-sample QC thresholds.** R's `mad()` is scaled by 1.4826, so "3 MADs" here is about 4.4 raw MADs. The lower gene limit is never below 200; `max_mt` has a 5% floor (it keeps near-zero-MT data such as CellBender-corrected counts from flagging every cell) and a ceiling `MT_CEILING`, so a uniformly degraded sample cannot pass just because all its cells look alike:
+3. **MAD-based per-sample QC thresholds** (rule of the ToolUniverse single-cell skill, `scripts/scrna_qc.py`). Genes and UMIs: outside median ± `NMADS_COUNTS` raw MADs on the log1p scale, both tails; genes also below `MIN_GENES`. Mitochondrial reads: above median + `NMADS_MT` raw MADs (upper tail only) or above `MT_CEILING`, so a uniformly degraded sample cannot pass just because all its cells look alike. A MAD of 0 flags nothing for that metric. The raw MAD is not R's default (`mad()` multiplies by 1.4826), so 3 raw MADs equal about 2 `mad()` units. This rule has no mitochondrial floor: when the median `percent.mt` is low (about 2% in cultured fibroblasts) the limit can fall near 3%, and when it is near 0 everywhere (for example CellBender-corrected counts) it would flag most cells with any mitochondrial reads. Check the limit at the QC gate and say so if it looks too tight for the tissue:
    ```r
-   NMADS_FEAT <- {NMADS_FEAT}      # from Step 5
-   MT_CEILING <- {MT_CEILING}      # percent, from Step 5
-   med_feat <- median(obj$nFeature_RNA); mad_feat <- mad(obj$nFeature_RNA)
-   min_feat <- max(200, med_feat - NMADS_FEAT * mad_feat)
-   max_feat <- med_feat + NMADS_FEAT * mad_feat
-   med_mt   <- median(obj$percent.mt);   mad_mt   <- mad(obj$percent.mt)
-   max_mt   <- min(max(min(100, med_mt + 3 * mad_mt), 5), MT_CEILING)
+   NMADS_COUNTS <- {NMADS_COUNTS}; NMADS_MT <- {NMADS_MT}   # from Step 5
+   MT_CEILING <- {MT_CEILING}; MIN_GENES <- {MIN_GENES}     # percent; genes
+   rawmad <- function(x) median(abs(x - median(x)))
+   lf <- log1p(obj$nFeature_RNA); lc <- log1p(obj$nCount_RNA)
+   mf <- rawmad(lf); mc <- rawmad(lc); mm <- rawmad(obj$percent.mt)
+   min_feat <- if (mf == 0) 0   else expm1(median(lf) - NMADS_COUNTS * mf)
+   max_feat <- if (mf == 0) Inf else expm1(median(lf) + NMADS_COUNTS * mf)
+   min_umi  <- if (mc == 0) 0   else expm1(median(lc) - NMADS_COUNTS * mc)
+   max_umi  <- if (mc == 0) Inf else expm1(median(lc) + NMADS_COUNTS * mc)
+   max_mt   <- min(if (mm == 0) Inf else median(obj$percent.mt) + NMADS_MT * mm, MT_CEILING)
    ```
    **Flag the cells that fail; do not remove them here.** Removal happens in Rmd 02 only after the user approves it (QC gate below):
    ```r
-   obj$qc_low_features  <- obj$nFeature_RNA <= min_feat
-   obj$qc_high_features <- obj$nFeature_RNA >= max_feat
-   obj$qc_high_mt       <- obj$percent.mt   >= max_mt
-   obj$qc_flag          <- obj$qc_low_features | obj$qc_high_features | obj$qc_high_mt
+   obj$qc_low_features  <- obj$nFeature_RNA < max(min_feat, MIN_GENES)
+   obj$qc_high_features <- obj$nFeature_RNA > max_feat
+   obj$qc_low_counts    <- obj$nCount_RNA   < min_umi
+   obj$qc_high_counts   <- obj$nCount_RNA   > max_umi
+   obj$qc_high_mt       <- obj$percent.mt   > max_mt
+   obj$qc_flag          <- obj$qc_low_features | obj$qc_high_features | obj$qc_low_counts |
+                           obj$qc_high_counts | obj$qc_high_mt
    ```
-4. **scDblFinder** via direct SCE construction (never use `as.SingleCellExperiment()` or `DietSeurat()` — both call defunct `PackageCheck()`). Score the cells that pass item 3; flagged cells get `NA`:
+4. **scDblFinder** (the doublet caller of this skill; Scrublet is not used), run per sample, via direct SCE construction (never use `as.SingleCellExperiment()` or `DietSeurat()` — both call defunct `PackageCheck()`). Score the cells that pass item 3; flagged cells get `NA`. Doublets are flagged and, after the QC gate, dropped; very high counts alone are not a reason to call a cell a doublet:
    ```r
    ok <- !obj$qc_flag
    counts_mat <- GetAssayData(obj, assay = "RNA", layer = "counts")[, ok]
@@ -279,7 +288,7 @@ Key sections:
      geom_point(size = 0.3, alpha = 0.5) + scale_x_log10() +
      geom_hline(yintercept = max_mt, linetype = 2) + labs(title = sid) + theme_bw())
    print(ggplot(obj@meta.data, aes(nFeature_RNA, fill = qc_flag)) + geom_histogram(bins = 80) +
-     geom_vline(xintercept = c(min_feat, max_feat), linetype = 2) + labs(title = sid) + theme_bw())
+     geom_vline(xintercept = c(max(min_feat, MIN_GENES), max_feat), linetype = 2) + labs(title = sid) + theme_bw())
    ```
 6. Save **every** cell of each sample, flags included, to `qc_rds/{sample_id}.seurat.rds` using exact sample IDs as filenames.
 7. Save `QC_adaptive_thresholds.csv`, one row per sample (start from `QC_summary <- NULL`, add one row per sample):
@@ -287,11 +296,12 @@ Key sections:
    QC_summary <- rbind(QC_summary, data.frame(
      sample_id = sid, n_cells = ncol(obj),
      n_low_features = sum(obj$qc_low_features), n_high_features = sum(obj$qc_high_features),
+     n_low_counts = sum(obj$qc_low_counts), n_high_counts = sum(obj$qc_high_counts),
      n_high_mt = sum(obj$qc_high_mt), n_flagged = sum(obj$qc_flag),
      n_doublets = sum(obj$scDblFinder.class == "doublet", na.rm = TRUE),
      med_umi = median(obj$nCount_RNA), med_genes = median(obj$nFeature_RNA), med_mt = median(obj$percent.mt),
      med_hb = median(obj$percent.hb), med_ribo = median(obj$percent.ribo),
-     min_feat = min_feat, max_feat = max_feat, max_mt = max_mt))
+     min_feat = max(min_feat, MIN_GENES), max_feat = max_feat, min_umi = min_umi, max_umi = max_umi, max_mt = max_mt))
    ```
 
 **QC gate — stop after Rmd 01 has run and before generating or running Rmd 02.** Read `QC_adaptive_thresholds.csv` and show the user the per-sample table. Flag samples that stand out from the others (few cells, low median UMIs or genes, high flagged or doublet fraction, high median hemoglobin in a non-blood tissue). Say what removing the flagged cells and the doublets would change, per sample (cells before → after). If `{CELLBENDER}` is no, say that the counts are not ambient-RNA-corrected and ask whether to check for it (markers of abundant cell types, or hemoglobin, appearing in clusters where they do not belong); SoupX is in the image and needs the raw matrix. Correcting counts changes the data, so report what it would change and ask first; this skill has no SoupX step yet. Then ask: "Remove the flagged cells? Remove the doublets?" Store the answers as `{APPLY_QC_FLAGS}` and `{REMOVE_DOUBLETS}` (`TRUE`/`FALSE`). Never set either to `TRUE` without the answer.
@@ -313,7 +323,7 @@ Key sections:
    merged$S.Score <- colMeans(norm_data[s_present, , drop = FALSE])
    ```
 3. **Rough clustering** for QC visualisation: `split(RNA, orig.ident)` → `SCTransform(glmGamPoi)` → `RunPCA` → `RunUMAP` → `FindClusters(resolution = 0.8)`. This is for inspection only — the integration Rmd will redo SCT from scratch.
-4. **QC plots**: DimPlot by rough.clusters, FeaturePlot for percent.mt / nFeature / doublet score, VlnPlot, cluster QC table with doublet % per cluster; also colour by `qc_flag`.
+4. **QC plots**: DimPlot by rough.clusters, FeaturePlot for percent.mt / nFeature / doublet score, VlnPlot, cluster QC table with flagged % and doublet % per cluster; also colour by `qc_flag`. Check whether the flagged cells form their own clusters (low genes and UMIs, high or very low mitochondrial reads: dying cells or empty droplets) or are spread over normal clusters (the limit may be too tight for this tissue); say which at the QC review.
 5. **Apply the removals the user approved at the QC gate** (Step 11). Define the two constants at the top of the Rmd, written as `FALSE` until the gate is answered, then set from `{APPLY_QC_FLAGS}` and `{REMOVE_DOUBLETS}`. **Never remove whole clusters** — only per-cell removal is appropriate; the cluster plots are for informational review, not for deciding which clusters to exclude.
    ```r
    APPLY_QC_FLAGS  <- FALSE   # set from the QC gate answer
