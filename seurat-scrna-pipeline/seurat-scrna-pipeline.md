@@ -273,6 +273,15 @@ Key sections:
    obj$scDblFinder.class <- as.character(sce$scDblFinder.class)[m]
    obj$scDblFinder.score <- sce$scDblFinder.score[m]
    ```
+
+   **10x GEM-X 4-plex on-chip multiplexing (OCM)** (Cell Ranger multi config with `ocm_barcode_ids`): each sample is loaded in its own chip well, so run scDblFinder per sample, never per chip. The expected multiplet rate **per sample** is higher than in a standard run (10x user guide CG000768 Rev B, p. 21; each sample uses one fourth of the GEMs):
+
+   | Cells recovered per sample | ~1,000 | ~2,000 | ~3,000 | ~4,000 | ~5,000 |
+   |---|---|---|---|---|---|
+   | Cells loaded | ~1,650 | ~3,300 | ~4,950 | ~6,600 | ~8,250 |
+   | Multiplet rate | ~1.5% | ~3.1% | ~4.6% | ~6.1% | ~7.6% |
+
+   The guide's recovery target is 500-5,000 cells per sample. Above 5,000 it gives no value; about 1.5% per 1,000 recovered cells is a linear extrapolation, and say so. scDblFinder's default `dbr.per1k` (0.008 in 1.26.9) is about half this rate. At the QC gate, show called against expected doublets for each sample; change `dbr.per1k` only if the user agrees.
 5. **QC plots before any removal**, per sample: the count–mitochondrial scatter and the gene-count histogram with the thresholds drawn, flagged cells coloured. Use `fig.width=7, fig.height=5, out.width="50%", fig.show="hold"` so the plots tile two per row:
    ```r
    print(ggplot(obj@meta.data, aes(nCount_RNA, percent.mt, colour = qc_flag)) +
